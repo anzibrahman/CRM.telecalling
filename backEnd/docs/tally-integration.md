@@ -18,9 +18,9 @@ Start the existing API normally. In a separate process, from `backEnd`, run `npm
 
 Only the ten agreed fields are accepted: `Customer`, `Address`, `State`, `Country`, `Contactperson`, `ContactNumber`, `Mobilenumber`, `Emailid`, `Tallyserialno`, and `Gstno`. No externalCustomerId is required or accepted.
 
-Match on the exact combination of `Customer` + `Tallyserialno` + `Mobilenumber`, after trimming leading/trailing whitespace. All three must be non-empty strings. A matching combination updates address, state, country, email, contact person, contact number and GST. Changing any matching field creates a new record and retains the old one, as agreed. Case, internal whitespace and phone formatting are preserved and therefore significant; no automatic fuzzy merging occurs.
+Match on the exact combination of customer name, mobile number, contact person, and CRM branch. Case and internal whitespace are significant. The Tally serial number is optional. An incoming serial fills a blank serial on a matching record, and an existing serial is retained. Excel skips other matching rows and reports them as duplicates. API imports continue to update the matching record's customer details.
 
-Many customers can share a Tally serial number. A unique compound database index on the internal company namespace and all three matching fields prevents duplicate matches. The company namespace is fixed internally; no company header/environment setting is required. If pre-existing data has duplicate matching combinations, index creation fails safely; reconcile those records before rollout instead of silently deleting data. This implementation does not automatically migrate or delete existing duplicates. Old externalCustomerId metadata/indexes can remain in MongoDB but are no longer used by this importer.
+The worker creates the branch-based unique index before removing the two superseded customer matching indexes. Restart the API and worker together when deploying this change. Existing customer records and assignments are retained. Records from earlier imports can match through their saved branch ID or branch label.
 
 ## 3. Stream an upload
 
@@ -36,7 +36,7 @@ Idempotency-Key: <unique-id-for-this-sync-run>
 X-Content-SHA256: <sha256-of-exact-body-bytes>
 ```
 
-Only `X-Tally-API-Key` is required as a custom header. Content-Type still describes the body. If retry headers are omitted, the server generates an import ID and calculates the checksum; repeated uploads still upsert by the three matching fields, but create separate import jobs. If supplying `Idempotency-Key`, also supply `X-Content-SHA256` to bind retries to content.
+Only `X-Tally-API-Key` is required as a custom header. Content-Type still describes the body. If retry headers are omitted, the server generates an import ID and calculates the checksum. Repeated uploads create separate import jobs and use the customer matching rules above. If supplying `Idempotency-Key`, also supply `X-Content-SHA256` to bind retries to content.
 
 The recommended body is a data wrapper: {"data": [customer objects]}. A single object in {"data": {...}} is also accepted. Only the data property is allowed at the wrapper level. Direct customer objects and direct arrays remain supported. Large arrays are parsed incrementally and split into batches without buffering the entire array. NDJSON is also supported for existing senders using Content-Type: application/x-ndjson. Example application/json payload for the Tally team:
 
@@ -59,7 +59,7 @@ The recommended body is a data wrapper: {"data": [customer objects]}. A single o
 }
 ```
 
-All fields must be strings. `Customer`, `Tallyserialno` and `Mobilenumber` must be non-empty. Other fields may be omitted and become empty strings: each line replaces the complete business-field values, not a partial patch. An empty string clears a field. Unknown fields, including company overrides, are rejected. Email receives basic structural validation if present. Phone numbers are preserved without assuming one country's format.
+The customer name is required. The serial number, mobile number, and contact person can be blank. Email and phone values are imported as text. Other fields may be omitted and become empty strings. Unknown fields, including company overrides, are rejected.
 
 Limits: 512 MiB per upload, 1,000,000 rows, 16 KiB per customer record, 500 rows per batch. Fields also have length limits. Compressed uploads are unsupported. One active import per source company provides backpressure; overlapping uploads return 409. Configure the reverse proxy to allow this route's body size and upload duration. Normal Express JSON parsing is bypassed. Standard JSON arrays are accepted directly; XML requires an adapter. Tally custom JSON mapping depends on the installed version and sender/TDL configuration.
 
@@ -83,7 +83,7 @@ Successful upload returns 202 with `id`, `status`, `total`, `processed`, `batchC
 
 On network error, retry the SAME sync with the same idempotency key/checksum. Matching existing jobs are returned; changed content under the same key returns 409. An upload already in progress returns its job ID with 409: poll instead of repeatedly sending the body. A failed/interrupted upload requires a NEW idempotency key when resubmitted. Back off on temporary errors/active imports; correct validation failures first.
 
-The worker bulk-upserts each batch and checkpoints only after success. Crash/retry replays writes safely. Duplicate matching combinations resolve to the last row in upload order. `processed` counts input rows, not distinct customers or inserts. Generation/batch checks prevent stale workers overwriting newer data. Temporary writes retry up to five claims; persistent failures mark the job failed. Earlier successful batches remain applied. Resending corrected data with a new key updates those rows safely.
+The worker bulk-upserts and checkpoints API batches. Repeated API rows with the same match update the same customer. The admin Excel import processes rows during the upload request and returns skipped rows and reasons with that response. Download them before closing the results popup. Sync activity retains the counts. If Excel processing is interrupted, upload the original file again. Earlier successful writes remain applied and matching rows are skipped on re-upload.
 
 Abandoned uploads fail after 30 minutes without a staged-batch heartbeat. Worker leases expire after five minutes for crash recovery. Temporary batch payloads expire after seven days; expired payloads require resubmission. Job metadata is retained for status/idempotency; plan a metadata archival policy if indefinite retention is unsuitable.
 
@@ -99,6 +99,6 @@ This is upsert sync, not snapshot replacement: customers absent from later uploa
 
 From `backEnd`: `npm run test:tally`. Tests use a separate temporary MongoDB instance, not `MONGO_URI`. Set `MONGOD_BINARY` for installations outside the default Windows path. Coverage includes batches, repeated syncs, validation, checksums, idempotency, access control, cursors, partial-write recovery, and stale writes. From `frontend`: `npm run build`.
 
-Before production, obtain source samples using the agreed three-field matching rule, configure credentials, start the worker, and test representative lakh-scale imports on staging while measuring memory, throughput, database latency, and CRM response times. The automated test uses 1,001 rows to cross batch boundaries; it is not a production capacity benchmark.
+Before production, obtain source samples using the branch-based matching rule, configure credentials, start the worker, and test representative lakh-scale imports on staging while measuring memory, throughput, database latency, and CRM response times. The automated test uses 1,001 rows to cross batch boundaries and does not measure production capacity.
 
 State and Country are optional strings of up to 150 characters. Use the exact capitalized keys. They do not affect customer matching.

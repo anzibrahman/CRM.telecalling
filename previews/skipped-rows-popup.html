@@ -1,0 +1,18 @@
+<div id="crm-skipped-popup" class="viz-dotted-background">
+  <section class="crm-window" aria-labelledby="crm-skipped-example-title">
+    <h2 id="crm-skipped-example-title">2 skipped Excel rows</h2>
+    <div class="crm-actions" inert>
+      <button class="crm-close" type="button">Close</button>
+      <button class="crm-download" type="button"><i data-lucide="download" aria-hidden="true"></i>Download Excel</button>
+    </div>
+  </section>
+</div>
+<style>
+  #crm-skipped-popup { display:grid; place-items:center; min-height:240px; padding:20px; box-sizing:border-box; font:14px system-ui,sans-serif; }
+  #crm-skipped-popup .crm-window { box-sizing:border-box; width:min(100%,384px); padding:20px; border:1px solid light-dark(#e2e8f0,#334155); border-radius:12px; background:light-dark(#fff,#0f172a); color:light-dark(#0f172a,#f1f5f9); box-shadow:0 12px 24px light-dark(#0f172a24,#0006); }
+  #crm-skipped-popup h2 { margin:0; font:600 16px/1.5 system-ui,sans-serif; }
+  #crm-skipped-popup .crm-actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:16px; }
+  #crm-skipped-popup button { display:inline-flex; align-items:center; gap:6px; border-radius:8px; padding:8px 12px; font:500 14px/1.4 system-ui,sans-serif; }
+  #crm-skipped-popup .crm-close { border:1px solid light-dark(#cbd5e1,#475569); color:inherit; background:transparent; }
+  #crm-skipped-popup .crm-download { border:1px solid transparent; background:light-dark(#1d4ed8,#2563eb); color:#fff; }
+</style>

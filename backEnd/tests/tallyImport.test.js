@@ -18,7 +18,7 @@ import Customer from "../model/secondaryUser/tallyCustomerSchema.js"
 import AssignCustomer from "../model/secondaryUser/assignCustomerSchema.js"
 import CustomerCall from "../model/secondaryUser/customerCallSchema.js"
 import models from "../model/auth/authSchema.js"
-import { TallyImport, TallyBatch, TallyRejectedRow, TallySequence } from "../model/tallyImportSchema.js"
+import { TallyImport, TallyBatch, TallySequence } from "../model/tallyImportSchema.js"
 import { ensureTallyIndexes } from "../services/tallyImportService.js"
 import { processNextTallyImport } from "../services/tallyWorker.js"
 import { normalizeTallyRecord, tallyUpsert } from "../services/tallyRecords.js"
@@ -30,7 +30,7 @@ const key = "test-only-tally-key-more-than-32-characters"
 const margKey = "test-only-marg-key-more-than-32-characters"
 const environment = Object.fromEntries(["TALLY_API_KEY_SHA256", "MARG_API_KEY_SHA256", "JWT_SECRET_KEY"].map(name => [name, process.env[name]]))
 const sha = body => createHash("sha256").update(body).digest("hex")
-const record = (id, extra = {}) => ({ Customer: "Same customer", ContactNumber: "0012345", Mobilenumber: "+919876543210", Tallyserialno: id, ...extra })
+const record = (id, extra = {}) => ({ Customer: `Customer ${id}`, ContactNumber: "0012345", Mobilenumber: "+919876543210", Tallyserialno: id, ...extra })
 const bodyFor = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n"
 async function upload(rows, requestId = "test-import", overrides = {}) {
   const body = typeof rows === "string" ? rows : bodyFor(rows)
@@ -61,7 +61,16 @@ before(async () => {
     catch (error) { connectionError = error.message; await new Promise(resolve => setTimeout(resolve, 100)) }
   }
   assert.ok(connected, `Isolated MongoDB did not start: ${connectionError}\n${diagnostic}`)
+  await Customer.collection.createIndex({ sourceCompanyId: 1, name: 1, Mobilenumber: 1 }, {
+    unique: true, name: "tally_customer_name_mobile", partialFilterExpression: { name: { $gt: "" } },
+  })
+  await Customer.collection.createIndex({ sourceCompanyId: 1, Customer: 1, Tallyserialno: 1, Mobilenumber: 1 }, {
+    unique: true, name: "tally_customer_match",
+  })
   await ensureTallyIndexes()
+  const indexNames = (await Customer.collection.indexes()).map(index => index.name)
+  assert.ok(indexNames.includes("tally_customer_branch_identity"))
+  assert.ok(!indexNames.includes("tally_customer_name_mobile") && !indexNames.includes("tally_customer_match"))
   process.env.TALLY_API_KEY_SHA256 = sha(key)
   process.env.MARG_API_KEY_SHA256 = sha(margKey)
   process.env.JWT_SECRET_KEY = "test-only-jwt-secret"
@@ -84,7 +93,7 @@ before(async () => {
   accuanetBranch = accuanet
 })
 beforeEach(async () => {
-  await Promise.all([Customer.deleteMany({}), TallyImport.deleteMany({}), TallyBatch.deleteMany({}), TallyRejectedRow.deleteMany({}), TallySequence.deleteMany({})])
+  await Promise.all([Customer.deleteMany({}), TallyImport.deleteMany({}), TallyBatch.deleteMany({}), TallySequence.deleteMany({})])
 })
 after(async () => {
   if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }
@@ -100,26 +109,39 @@ after(async () => {
 test("report imports Excel rows and allocates the union of numeric range and checked customers", async () => {
   const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" }
   const post = (path, body) => fetch(`${base}/report/${path}`, { method: "POST", headers, body: JSON.stringify(body) })
-  const { insertedId: staffId } = await models.Staff.collection.insertOne({ name: "Allocation staff", role: "Staff" })
+  const { insertedId: staffId } = await models.Staff.collection.insertOne({
+    name: "Allocation staff", role: "Staff", isVerified: true, email: "allocation@example.test", attendanceId: 102,
+  })
+  const { insertedId: inactiveStaffId } = await models.Staff.collection.insertOne({
+    name: "Inactive staff", role: "Staff", isVerified: false, email: "inactive-allocation@example.test", attendanceId: 103,
+  })
   const staff = await (await fetch(`${base}/report/staff`, { headers })).json()
   assert.ok(staff.data.some(member => member._id === String(staffId)))
+  assert.ok(!staff.data.some(member => member._id === String(inactiveStaffId)))
   const imported = await post("imports", { data: ["2", "10", "11", "100", "3A"].map(serial =>
     record(serial, { Pincode: "001234", Company: "Example Company" })
   ) })
-  assert.equal(imported.status, 202)
+  assert.equal(imported.status, 200)
   assert.equal((await imported.json()).branch, "Marg")
-  await processNextTallyImport()
   const rows = await Customer.find().lean()
   assert.equal(rows.length, 5)
   assert.equal(rows[0].Pincode, "001234")
   assert.equal(rows[0].Company, "Example Company")
   const checked = rows.filter(row => ["10", "100"].includes(row.Tallyserialno))
   const selection = { staffId, start: "2", end: "11", customerIds: checked.map(row => row._id) }
+  assert.equal((await post("assign", { ...selection, staffId: inactiveStaffId })).status, 404)
   const rangePreview = await fetch(`${base}/report?start=2&end=11`, { headers })
   assert.equal(rangePreview.status, 200)
   assert.deepEqual((await rangePreview.json()).data.map(row => row.Tallyserialno).sort(), ["10", "11", "2"])
+  const fullReport = await (await fetch(`${base}/report?branch=Marg`, { headers })).json()
+  const firstRows = await (await fetch(`${base}/report?branch=Marg&rowStart=2&rowEnd=4&limit=2`, { headers })).json()
+  assert.equal(firstRows.matchingTotal, 3)
+  assert.deepEqual(firstRows.data.map(row => row._id), fullReport.data.slice(1, 3).map(row => row._id))
+  const laterRows = await (await fetch(`${base}/report?branch=Marg&rowStart=2&rowEnd=4&limit=2&after=${firstRows.nextCursor}`, { headers })).json()
+  assert.deepEqual(laterRows.data.map(row => row._id), [fullReport.data[3]._id])
+  assert.equal(laterRows.nextCursor, null)
   for (let attempt = 0; attempt < 2; attempt++) {
-    const response = await post("assign", selection)
+    const response = await post("assign", { ...selection, pendingOnly: attempt === 0 })
     assert.equal(response.status, 200)
     assert.equal((await response.json()).assigned, 4)
   }
@@ -133,6 +155,18 @@ test("report imports Excel rows and allocates the union of numeric range and che
   const margSearch = await fetch(`${base}/report?search=Marg`, { headers }).then(res => res.json())
   assert.deepEqual(margSearch.data.map(row => row.Tallyserialno), ["3A"])
   assert.equal(remaining.nextCursor, null)
+  assert.equal(remaining.total, 1)
+  assert.equal(remaining.matchingTotal, 1)
+  const allCustomers = await (await fetch(`${base}/report?allocation=all&branch=Marg&gst=without&limit=10`, { headers })).json()
+  assert.equal(allCustomers.total, 5)
+  assert.equal(allCustomers.matchingTotal, 5)
+  assert.equal(allCustomers.data.filter(row => row.isAllocated).length, 4)
+  assert.equal(allCustomers.data.find(row => row.Tallyserialno === "3A").isAllocated, false)
+  assert.equal((await post("assign", { ...selection, pendingOnly: true })).status, 404)
+  const otherBranch = await (await fetch(`${base}/report?branch=Tally`, { headers })).json()
+  assert.deepEqual(otherBranch.data, [])
+  assert.equal(otherBranch.total, 1)
+  assert.equal(otherBranch.matchingTotal, 0)
   const allocatedSearch = await fetch(`${base}/report?search=100`, { headers }).then(res => res.json())
   assert.deepEqual(allocatedSearch.data, [])
   const allocatedRange = await fetch(`${base}/report?start=2&end=11`, { headers }).then(res => res.json())
@@ -169,7 +203,7 @@ test("report imports Excel rows and allocates the union of numeric range and che
   assert.equal(String(call.customerId), report.data[0]._id)
   assert.equal(call.outcome, draft.outcome)
   assert.equal(call.followUpDate.toISOString(), draft.followUpDate)
-  assert.equal(call.primeAttention, true)
+  assert.equal(call.primeAttention, undefined)
   assert.equal(call.remarks, draft.remarks)
   await CustomerCall.create({ customerId: new mongoose.Types.ObjectId(), staffId: new mongoose.Types.ObjectId(), outcome: draft.outcome })
   const callsResponse = await fetch(`${base}/assigned/calls?outcome=Convert%20to%20Lead`, { headers: staffHeaders })
@@ -177,14 +211,14 @@ test("report imports Excel rows and allocates the union of numeric range and che
   const history = await callsResponse.json()
   assert.equal(history.counts[draft.outcome], 1)
   assert.equal(history.data.length, 1)
-  assert.equal(history.data[0].customerName, "Same customer")
+  assert.equal(history.data[0].customerName, report.data[0].Customer)
   assert.equal(history.data[0].outcome, draft.outcome)
-  assert.equal(history.data[0].createdAt, call.createdAt.toISOString())
+  assert.equal(history.data[0].createdAt, call.lastCallAt.toISOString())
   const pending = await fetch(`${base}/assigned?outcome=Not%20Yet%20Called`, { headers: staffHeaders }).then(res => res.json())
   assert.equal(pending.total, 3)
   assert.ok(pending.data.every(customer => customer._id !== report.data[0]._id))
   assert.equal(history.data[0].followUpDate, draft.followUpDate)
-  const { insertedId: idleStaffId } = await models.Staff.collection.insertOne({ name: "No calls", role: "Staff", email: "idle@example.test", attendanceId: 101 })
+  const { insertedId: idleStaffId } = await models.Staff.collection.insertOne({ name: "No calls", role: "Staff", isVerified: true, email: "idle@example.test", attendanceId: 101 })
   await CustomerCall.create({ customerId: call.customerId, staffId, outcome: "Wrong Number" })
   const summaryUrl = `${base}/report/call-summary`
   assert.equal((await fetch(summaryUrl, { headers: staffHeaders })).status, 403)
@@ -192,17 +226,46 @@ test("report imports Excel rows and allocates the union of numeric range and che
   assert.equal(summaryResponse.status, 200)
   const summary = await summaryResponse.json()
   assert.equal(summary.totals.total, 2)
-  assert.equal(summary.totals.outcomes[draft.outcome], 1)
+  assert.equal(summary.totals.pending, 3)
+  assert.equal(summary.totals.outcomes["Wrong Number"], 1)
+  assert.equal(summary.totals.outcomes[draft.outcome], undefined)
   assert.equal(summary.staff.find(member => member._id === String(staffId)).total, 2)
   assert.equal(summary.staff.find(member => member._id === String(idleStaffId)).total, 0)
   assert.equal(summary.staff.find(member => member._id === String(staffId)).assignedCount, 4)
+  assert.equal(summary.staff.find(member => member._id === String(staffId)).pendingCount, 3)
   assert.equal(summary.staff.find(member => member._id === String(idleStaffId)).assignedCount, 0)
   const dated = await (await fetch(`${summaryUrl}?period=date&date=1900-01-01`, { headers })).json()
   assert.equal(dated.staff.find(member => member._id === String(staffId)).assignedCount, 4)
   assert.equal(dated.totals.total, 0)
+  assert.equal(dated.totals.pending, 3)
+  assert.equal(dated.staff.find(member => member._id === String(staffId)).pendingCount, 3)
   const updatedCustomerId = report.data[1]._id
-  assert.equal((await logCall(updatedCustomerId, { ...draft, outcome: "Interested" })).status, 201)
-  assert.equal((await logCall(updatedCustomerId, { ...draft, outcome: "Not Interested" })).status, 201)
+  const softwareDetails = { softwareTrade: "Retail Trading", currentSoftware: "Marg", serialNumber: "00042" }
+  assert.equal((await logCall(updatedCustomerId, { ...draft, ...softwareDetails, outcome: "Interested" })).status, 201)
+  const interestedHistory = await (await fetch(`${base}/assigned/calls?outcome=Interested`, { headers: staffHeaders })).json()
+  const interestedSummary = await (await fetch(`${summaryUrl}/details?outcome=Interested`, { headers })).json()
+  for (const [key, value] of Object.entries(softwareDetails)) {
+    assert.equal(interestedHistory.data[0][key], value)
+    assert.equal(interestedSummary.data[0][key], value)
+  }
+  const overwritten = await logCall(updatedCustomerId, { ...draft, ...softwareDetails, outcome: "Not Interested" })
+  assert.equal(overwritten.status, 201)
+  assert.equal((await overwritten.json()).id, interestedSummary.data[0]._id)
+  assert.equal(await CustomerCall.countDocuments({ customerId: updatedCustomerId, staffId }), 1)
+  const current = await CustomerCall.findById(interestedSummary.data[0]._id).lean()
+  assert.equal(current.callCount, 2)
+  const day = Object.keys(current.dailyCounts)[0]
+  const previousDay = new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10)
+  await CustomerCall.updateOne({ _id: current._id }, { $inc: {
+    [`dailyCounts.${day}`]: -1, [`dailyCounts.${previousDay}`]: 1,
+  } })
+  const today = await (await fetch(`${summaryUrl}?period=today`, { headers })).json()
+  assert.equal(today.totals.total, 3)
+  assert.equal(today.totals.outcomes["Not Interested"], 1)
+  assert.equal(today.totals.outcomes.Interested, undefined)
+  const previous = await (await fetch(`${summaryUrl}?period=date&date=${previousDay}`, { headers })).json()
+  assert.equal(previous.totals.total, 1)
+  assert.deepEqual(previous.totals.outcomes, {})
   await AssignCustomer.create({ _id: new mongoose.Types.ObjectId(), staffId, assignedBy: staffId })
   const updatedReport = await (await fetch(`${base}/assigned`, { headers: staffHeaders })).json()
   assert.equal(updatedReport.total, 4)
@@ -221,30 +284,58 @@ test("report imports Excel rows and allocates the union of numeric range and che
   const details = (await detailsResponse.json()).data
   assert.equal(details.length, 1)
   const [detail] = details
-  assert.equal(detail.remarks, draft.remarks)
+  assert.equal(detail.remarks, "")
+  assert.equal(detail.followUpDate, null)
+  assert.equal(detail.softwareTrade, undefined)
+  assert.equal(detail.currentSoftware, undefined)
+  assert.equal(detail.serialNumber, undefined)
   assert.ok(detail.createdAt)
   assert.equal(detail.staffId, String(staffId))
   assert.equal(detail.assignment.staffId, String(staffId))
-  const transfer = requestHeaders => fetch(transferUrl, {
+  const transfer = (requestHeaders, branch = "Marg") => fetch(transferUrl, {
     method: "PATCH", headers: requestHeaders, body: JSON.stringify({
-      fromStaffId: staffId, toStaffId: idleStaffId, outcome: "Not Interested",
+      fromStaffId: staffId, toStaffId: idleStaffId, outcome: "Not Interested", branch,
     }),
   })
   assert.equal((await transfer(staffHeaders)).status, 403)
+  assert.equal((await (await transfer(headers, "Tally")).json()).reassigned, 0)
+  const cametSummary = await (await fetch(`${summaryUrl}?branch=Tally`, { headers })).json()
+  assert.equal(cametSummary.totals.total, 0)
+  assert.equal(cametSummary.totals.pending, 0)
+  const margSummary = await (await fetch(`${summaryUrl}?branch=Marg`, { headers })).json()
+  assert.equal(margSummary.staff.find(member => member._id === String(staffId)).assignedCount, 4)
+  assert.equal(margSummary.totals.outcomes["Not Interested"], 1)
+  assert.deepEqual((await (await fetch(`${detailsUrl}&branch=Tally`, { headers })).json()).data, [])
+  assert.equal((await (await fetch(`${detailsUrl}&branch=Marg`, { headers })).json()).data[0]._id, detail._id)
+  const originalAssignment = await AssignCustomer.findById(updatedCustomerId).lean()
+  const originalCall = await CustomerCall.findById(detail._id).lean()
+  const assignmentCount = await AssignCustomer.countDocuments()
+  const callCount = await CustomerCall.countDocuments()
   const moved = await transfer(headers)
   assert.equal(moved.status, 200)
   assert.equal((await moved.json()).reassigned, 1)
   assert.equal((await (await transfer(headers)).json()).reassigned, 0)
   const assignment = await AssignCustomer.findById(updatedCustomerId).lean()
   assert.equal(String(assignment.staffId), String(idleStaffId))
+  assert.deepEqual(assignment._id, originalAssignment._id)
+  assert.deepEqual(assignment.assignedBy, originalAssignment.assignedBy)
+  assert.equal(String(assignment.carriedCallId), detail._id)
+  assert.deepEqual(await CustomerCall.findById(detail._id).lean(), originalCall)
+  assert.equal(await AssignCustomer.countDocuments(), assignmentCount)
+  assert.equal(await CustomerCall.countDocuments(), callCount)
   assert.equal(assignment.transfers, undefined)
   const afterTransfer = await (await fetch(summaryUrl, { headers })).json()
+  assert.equal(afterTransfer.totals.pending, 2)
   const source = afterTransfer.staff.find(member => member._id === String(staffId))
   const destination = afterTransfer.staff.find(member => member._id === String(idleStaffId))
   assert.equal(source.assignedCount, 3)
   assert.equal(destination.assignedCount, 1)
+  assert.equal(source.pendingCount, 2)
+  assert.equal(destination.pendingCount, 0)
   assert.equal(source.outcomes["Not Interested"], undefined)
-  assert.equal(source.outcomes.Interested, 1)
+  assert.equal(source.outcomes.Interested, undefined)
+  assert.equal(source.total, 4)
+  assert.equal(destination.total, 0)
   assert.equal(destination.outcomes["Not Interested"], 1)
   assert.equal((await fetch(`${base}/assigned`, { headers: staffHeaders }).then(res => res.json())).total, 3)
   const historyUrl = `${base}/assigned/calls?outcome=Not%20Interested`
@@ -254,11 +345,111 @@ test("report imports Excel rows and allocates the union of numeric range and che
   const received = await fetch(`${base}/assigned?outcome=Not%20Interested`, { headers: recipientHeaders }).then(res => res.json())
   assert.equal(received.total, 1)
   assert.equal(received.data[0]._id, updatedCustomerId)
-  assert.equal(received.data[0].latestCall.remarks, draft.remarks)
-  assert.equal(received.data[0].latestCall.followUpDate, draft.followUpDate)
+  assert.equal(received.data[0].latestCall.remarks, "")
+  assert.equal(received.data[0].latestCall.followUpDate, null)
   const receivedHistory = await fetch(historyUrl, { headers: recipientHeaders }).then(res => res.json())
   assert.equal(receivedHistory.data[0]._id, detail._id)
-  assert.equal(String((await CustomerCall.findById(detail._id).lean()).staffId), String(idleStaffId))
+  assert.equal(String((await CustomerCall.findById(detail._id).lean()).staffId), String(staffId))
+  let recipientCallId
+  let submissions = 0
+  for (const [outcome, tile] of [
+    ["Switched Off", "No Answer"], ["Unreachable", "No Answer"], ["Busy", "No Answer"], ["No Answer", "No Answer"],
+    ["Interested", "Interested"], ["Follow-up Needed", "Interested"], ["Callback Requested", "Interested"],
+    ["Do Not Call", "Do Not Call"],
+  ]) {
+    const savedOutcome = await fetch(`${base}/assigned/${updatedCustomerId}/calls`, {
+      method: "POST",
+      headers: { ...recipientHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ outcome, ...softwareDetails }),
+    })
+    assert.equal(savedOutcome.status, 201)
+    const saved = await savedOutcome.json()
+    recipientCallId ??= saved.id
+    assert.equal(saved.id, recipientCallId)
+    assert.notEqual(saved.id, detail._id)
+    assert.equal(saved.tileOutcome, tile)
+    const stored = await CustomerCall.findById(saved.id).lean()
+    assert.equal(stored.outcome, tile)
+    assert.equal(stored.callCount, ++submissions)
+    assert.equal(stored.selectedOutcome, tile === outcome ? undefined : outcome)
+    const filter = encodeURIComponent(tile)
+    const filtered = await (await fetch(`${base}/assigned?outcome=${filter}`, { headers: recipientHeaders })).json()
+    assert.equal(filtered.outcomeCounts[tile], 1)
+    assert.equal(filtered.data[0]._id, updatedCustomerId)
+    const tileHistory = await (await fetch(`${base}/assigned/calls?outcome=${filter}`, { headers: recipientHeaders })).json()
+    const historyRow = tileHistory.data.find(row => row._id === saved.id)
+    assert.equal(historyRow.outcome, outcome)
+    assert.equal(historyRow.status, tile)
+    for (const [key, value] of Object.entries(softwareDetails)) {
+      assert.equal(historyRow[key], tile === "Interested" ? value : undefined)
+    }
+  }
+  const groupedSummary = await (await fetch(summaryUrl, { headers })).json()
+  const recipientSummary = groupedSummary.staff.find(member => member._id === String(idleStaffId))
+  assert.equal(recipientSummary.total, 8)
+  assert.deepEqual(recipientSummary.outcomes, { "Do Not Call": 1 })
+  assert.equal(await CustomerCall.countDocuments({ customerId: updatedCustomerId }), 2)
+  const transferSelection = body => fetch(transferUrl, {
+    method: "PATCH", headers, body: JSON.stringify(body),
+  })
+  const keepStatus = await transferSelection({
+    fromStaffId: idleStaffId, toStaffId: staffId, outcome: "Do Not Call", callIds: [recipientCallId], mode: "same",
+  })
+  assert.equal((await keepStatus.json()).reassigned, 1)
+  const returnedQueue = await (await fetch(`${base}/assigned?outcome=Do%20Not%20Call`, { headers: staffHeaders })).json()
+  assert.equal(returnedQueue.data[0].latestCall.outcome, "Do Not Call")
+  const inactiveTarget = await transferSelection({ toStaffId: inactiveStaffId, outcome: "Wrong Number", mode: "fresh" })
+  assert.equal(inactiveTarget.status, 404)
+  const fresh = await transferSelection({ toStaffId: idleStaffId, outcome: "Wrong Number", mode: "fresh" })
+  assert.equal((await fresh.json()).reassigned, 1)
+  assert.equal(String((await CustomerCall.findById(call._id).lean()).staffId), String(staffId))
+  const pendingUrl = `${base}/assigned?outcome=Not%20Yet%20Called`
+  const freshQueue = await (await fetch(pendingUrl, { headers: recipientHeaders })).json()
+  assert.deepEqual(freshQueue.data.map(row => row._id), [report.data[0]._id])
+  const pendingSummary = await (await fetch(summaryUrl, { headers })).json()
+  assert.equal(pendingSummary.staff.find(row => row._id === String(idleStaffId)).pendingCount, 1)
+  const freshCall = await fetch(`${base}/assigned/${report.data[0]._id}/calls`, {
+    method: "POST", headers: { ...recipientHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ outcome: "No Answer" }),
+  })
+  assert.equal(freshCall.status, 201)
+  assert.equal((await (await fetch(pendingUrl, { headers: recipientHeaders })).json()).total, 0)
+  const unassignedId = rows.find(row => row.Tallyserialno === "3A")._id
+  const unassignedCall = await CustomerCall.create({ customerId: unassignedId, staffId, outcome: "Not Interested" })
+  assert.equal((await (await transfer(headers)).json()).reassigned, 0)
+  assert.equal(await AssignCustomer.findById(unassignedId), null)
+  assert.equal(String((await CustomerCall.findById(unassignedCall._id)).staffId), String(staffId))
+  const { insertedId: bulkStaffId } = await models.Staff.collection.insertOne({
+    name: "Bulk recipient", role: "Staff", isVerified: true, email: "bulk-allocation@example.test", attendanceId: 104,
+  })
+  const extraCall = await logCall(report.data[2]._id, { outcome: "No Answer" })
+  assert.equal(extraCall.status, 201)
+  const allStaffTransfer = await transferSelection({ toStaffId: bulkStaffId, outcome: "No Answer", mode: "same" })
+  assert.equal(allStaffTransfer.status, 200)
+  assert.equal((await allStaffTransfer.json()).reassigned, 2)
+  const bulkHeaders = { Authorization: `Bearer ${jwt.sign({ userId: String(bulkStaffId) }, process.env.JWT_SECRET_KEY)}` }
+  const bulkQueue = await (await fetch(`${base}/assigned?outcome=No%20Answer`, { headers: bulkHeaders })).json()
+  assert.deepEqual(new Set(bulkQueue.data.map(row => row._id)), new Set([report.data[0]._id, report.data[2]._id]))
+  const scheduledCustomerIds = Array.from({ length: 52 }, () => new mongoose.Types.ObjectId())
+  await Customer.collection.insertMany(scheduledCustomerIds.map((_id, index) => ({
+    _id, name: `Scheduled ${index}`, sourceCompanyId: rows[0].sourceCompanyId,
+  })))
+  await AssignCustomer.insertMany(scheduledCustomerIds.map(_id => ({ _id, staffId: idleStaffId, assignedBy: staffId })))
+  const scheduled = await CustomerCall.insertMany(Array.from({ length: 52 }, (_, index) => ({
+    customerId: scheduledCustomerIds[index], staffId: idleStaffId, outcome: "Busy",
+    followUpDate: new Date(Date.UTC(2070, 0, 1 + (index * 7) % 13)),
+  })))
+  const historyByDate = `${base}/assigned/calls?outcome=No%20Answer`
+  const firstCalls = await (await fetch(historyByDate, { headers: recipientHeaders })).json()
+  assert.equal(firstCalls.data.length, 50)
+  assert.ok(firstCalls.nextCursor)
+  const nextCalls = await (await fetch(`${historyByDate}&before=${encodeURIComponent(firstCalls.nextCursor)}`, { headers: recipientHeaders })).json()
+  const orderedCalls = [...firstCalls.data, ...nextCalls.data]
+  const expectedOrder = scheduled.sort((a, b) =>
+    a.followUpDate - b.followUpDate || String(b._id).localeCompare(String(a._id)))
+  assert.deepEqual(orderedCalls.slice(0, 52).map(call => call._id), expectedOrder.map(call => String(call._id)))
+  assert.ok(orderedCalls.slice(52).every(call => !call.followUpDate))
+  assert.equal(nextCalls.nextCursor, null)
 })
 
 test("Tally push accepts the new customer fields without a serial or mobile", async () => {
@@ -294,8 +485,7 @@ test("Tally push accepts the new customer fields without a serial or mobile", as
       { name: "Explicit state and country", Tallyserialno: "000130", state: "Ontario", country: "Canada" },
     ] }),
   })
-  assert.equal(excelUpload.status, 202)
-  await processNextTallyImport()
+  assert.equal(excelUpload.status, 200)
   assert.equal((await Customer.findOne({ Tallyserialno: "000124" }).lean()).location, "Central Delhi")
   assert.equal((await Customer.findOne({ Tallyserialno: "000125" }).lean()).Country, "India")
   assert.equal((await Customer.findOne({ Tallyserialno: "000126" }).lean()).location, "Existing location")
@@ -404,32 +594,31 @@ test("data wrappers accept single and bulk customers without buffering the whole
   }
 })
 
-test("agreed eight-field matching updates details and inserts when any matching field changes", async () => {
-  const original = record("shared-installation", { Customer: "ABC Traders", Address: "Old address", Emailid: "old@example.com" })
+test("API matching uses name, mobile, contact person and branch while retaining an existing serial", async () => {
+  const original = record("shared-installation", { Customer: "ABC Traders", Contactperson: "Priya", Address: "Old address", Emailid: "old@example.com" })
   assert.equal((await upload([original], "original")).status, 202)
   await processNextTallyImport()
   const first = await Customer.findOne({ Customer: "ABC Traders" }).lean()
-  const updated = { ...original, Address: "New address", Emailid: "new@example.com", Contactperson: "New contact", ContactNumber: "0019999", Gstno: "32ABCDE1234F1Z5" }
+  const updated = { ...original, Tallyserialno: "another-serial", Address: "New address", Emailid: "new@example.com", ContactNumber: "0019999", Gstno: "32ABCDE1234F1Z5" }
   assert.equal((await upload([updated], "details-update")).status, 202)
   await processNextTallyImport()
   assert.equal(await Customer.countDocuments(), 1)
   const saved = await Customer.findById(first._id).lean()
+  assert.equal(saved.Tallyserialno, original.Tallyserialno)
   for (const field of ["Address", "Emailid", "Contactperson", "ContactNumber", "Gstno"]) assert.equal(saved[field], updated[field])
   const variants = [
     { ...updated, Customer: "Different customer" },
     { ...updated, Mobilenumber: "+919876543211" },
-    { ...updated, Tallyserialno: "different-installation" },
+    { ...updated, Contactperson: "Arun" },
   ]
   assert.equal((await upload(variants, "new-matches")).status, 202)
   await processNextTallyImport()
   assert.equal(await Customer.countDocuments(), 4)
-  assert.equal(await Customer.countDocuments({ Tallyserialno: "shared-installation" }), 3)
+  assert.equal(await Customer.countDocuments({ Tallyserialno: "shared-installation" }), 1)
   assert.equal((await upload([updated, ...variants], "repeat-all")).status, 202)
   await processNextTallyImport()
   assert.equal(await Customer.countDocuments(), 4)
-  for (const field of ["Customer", "Tallyserialno"]) {
-    assert.throws(() => normalizeTallyRecord({ ...original, [field]: "  " }, 1), new RegExp(`${field} is required`))
-  }
+  assert.throws(() => normalizeTallyRecord({ ...original, Customer: "  " }, 1), /Customer is required/)
   await assert.rejects(Customer.collection.insertOne({ ...saved, _id: new mongoose.Types.ObjectId() }), error => error.code === 11000)
 })
 
@@ -470,86 +659,83 @@ test("Excel imports valid rows and reports skipped rows using their original she
     { name: "Valid customer", email: "not an address", phone1: "office ext. 42", mobile: 12345 },
     { name: "" },
   ], [4, 7, 11])
-  assert.equal(response.status, 202)
+  assert.equal(response.status, 200)
   const job = await response.json()
   assert.equal(job.total, 1)
   assert.equal(job.skipped, 2)
-  assert.equal(job.canDownloadSkipped, true)
-  await processNextTallyImport()
+  assert.equal(response.headers.get("cache-control"), "no-store")
+  assert.equal(await TallyBatch.countDocuments({ jobId: job.id }), 0)
   assert.equal(await Customer.countDocuments(), 1)
   assert.ok(await Customer.exists({
     name: "Valid customer", Emailid: "not an address", ContactNumber: "office ext. 42", Mobilenumber: "12345",
   }))
-  const detailsUrl = `${url}/${job.id}/skipped-rows`
-  assert.equal((await fetch(detailsUrl)).status, 401)
-  const { data: skipped } = await (await fetch(detailsUrl, { headers })).json()
-  assert.deepEqual(skipped, [
-    { row: 4, customer: "Correctable customer", reason: "State must be a string" },
-    { row: 11, customer: "", reason: "Customer is required for matching existing customers" },
-  ])
-  const exportUrl = `${url}/${job.id}/skipped-export`
-  assert.equal((await fetch(exportUrl)).status, 401)
-  const exportResponse = await fetch(exportUrl, { headers })
-  assert.equal(exportResponse.status, 200)
-  const download = await exportResponse.json()
+  const download = job.skippedExport
   assert.deepEqual(download, {
     headers: ["Name", "Email"],
     rows: [
-      { row: 4, values: ["Correctable customer", "invalid address@example.com"] },
-      { row: 11, values: ["", ""] },
+      { row: 4, customer: "Correctable customer", reason: "State must be a string", values: ["Correctable customer", "invalid address@example.com"] },
+      { row: 11, customer: "", reason: "Customer is required for matching existing customers", values: ["", ""] },
     ],
-    issues: skipped,
   })
+  const stored = await TallyImport.collection.findOne({ _id: new mongoose.Types.ObjectId(job.id) })
+  assert.equal(stored.skippedRows, undefined)
+  assert.equal(stored.skippedExport, undefined)
+  assert.equal((await mongoose.connection.db.listCollections({ name: "tallyrejectedrows" }).toArray()).length, 0)
   const { data: jobs } = await (await fetch(url, { headers })).json()
   assert.equal(jobs[0].processed, 1)
   assert.equal(jobs[0].skipped, 2)
   assert.equal(jobs[0].skippedRows, undefined)
   const invalid = await post([{ name: "", email: "no email" }], [8])
-  assert.equal(invalid.status, 202)
+  assert.equal(invalid.status, 200)
   const failed = await invalid.json()
   assert.equal(failed.status, "failed")
   assert.equal(failed.skipped, 1)
   assert.equal(failed.total, 0)
   assert.equal((await TallyImport.findById(failed.id)).active, false)
-  assert.equal(failed.canDownloadSkipped, true)
+  assert.equal(failed.skippedExport.rows[0].row, 8)
   const corrected = await post([{ name: download.rows[0].values[0], email: "" }], [2])
-  assert.equal(corrected.status, 202)
+  assert.equal(corrected.status, 200)
   assert.equal((await corrected.json()).skipped, 0)
-  await processNextTallyImport()
   assert.ok(await Customer.exists({ name: "Correctable customer" }))
 })
 
-test("reimporting unchanged Excel rows counts and exports duplicates", async () => {
+test("Excel skips matching customers, fills a missing serial, and separates branches and contacts", async () => {
   const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" }
   const url = `${base}/report/imports`
-  const post = async email => {
+  const post = async (email, extra = {}, branchId) => {
     const response = await fetch(url, {
       method: "POST", headers, body: JSON.stringify({
-        data: [{ name: "Repeat customer", email }], rowNumbers: [4],
+        data: [{ name: "Repeat customer", mobile: "123", contact: "Priya", email, ...extra }], rowNumbers: [4], branchId,
         exportColumns: [{ key: "name", label: "Name" }, { key: "email", label: "Email" }],
       }),
     })
-    assert.equal(response.status, 202)
+    assert.equal(response.status, 200)
     const job = await response.json()
-    await processNextTallyImport()
     return job
   }
   await post("original@example.com")
-  const duplicate = await post("original@example.com")
+  const original = await Customer.findOne().lean()
+  await Customer.updateOne({ _id: original._id }, { $unset: { importMatchKey: 1 } })
+  const duplicate = await post("changed@example.com")
   const { data: jobs } = await (await fetch(url, { headers })).json()
   const result = jobs.find(job => job.id === duplicate.id)
   assert.equal(result.status, "completed")
   assert.equal(result.processed, 0)
   assert.equal(result.skipped, 1)
   assert.equal(result.duplicateSkipped, 1)
-  const response = await fetch(`${url}/${duplicate.id}/skipped-export`, { headers })
-  assert.equal(response.status, 200)
-  const exported = await response.json()
-  assert.deepEqual(exported.rows, [{ row: 4, values: ["Repeat customer", "original@example.com"] }])
-  assert.match(exported.issues[0].reason, /Duplicate data/)
-  await post("changed@example.com")
+  assert.equal(duplicate.skippedExport.rows[0].row, 4)
+  assert.deepEqual(duplicate.skippedExport.rows[0].values, ["Repeat customer", "changed@example.com"])
+  assert.match(duplicate.skippedExport.rows[0].reason, /Duplicate data/)
+  await post("changed@example.com", { Tallyserialno: "00023" })
   assert.equal(await Customer.countDocuments(), 1)
-  assert.equal((await Customer.findOne().lean()).Emailid, "changed@example.com")
+  const filled = await Customer.findById(original._id).lean()
+  assert.equal(filled.Emailid, "original@example.com")
+  assert.equal(filled.Tallyserialno, "00023")
+  await post("other@example.com", { Tallyserialno: "99" })
+  assert.equal((await Customer.findById(original._id).lean()).Tallyserialno, "00023")
+  await post("other@example.com", { contact: "Arun" })
+  await post("other@example.com", {}, cametBranch._id)
+  assert.equal(await Customer.countDocuments(), 3)
 })
 
 test("Excel worker skips a database-rejected row and saves the other rows in the batch", async () => {
@@ -567,7 +753,9 @@ test("Excel worker skips a database-rejected row and saves the other rows in the
     unique: true, partialFilterExpression: { Emailid: { $gt: "" } },
   })
   try {
-    await Customer.collection.insertOne({ name: "Existing customer", Emailid: "shared@example.com" })
+    await Customer.collection.insertOne({
+      name: "Existing customer", Emailid: "shared@example.com", sourceCompanyId: "camet-tally", branch: "Marg",
+    })
     const response = await fetch(url, {
       method: "POST", headers, body: JSON.stringify({
         data: [
@@ -581,12 +769,11 @@ test("Excel worker skips a database-rejected row and saves the other rows in the
         exportColumns: [{ key: "name", label: "Name" }, { key: "email", label: "Email" }],
       }),
     })
-    assert.equal(response.status, 202)
+    assert.equal(response.status, 200)
     const job = await response.json()
-    assert.equal(job.skipped, 1)
+    assert.equal(job.skipped, 2)
     assert.equal(job.branch, "Tally")
     assert.equal(job.branchId, String(cametBranch._id))
-    await processNextTallyImport()
     const completed = await TallyImport.findById(job.id).lean()
     assert.equal(completed.status, "completed")
     assert.equal(completed.processed, 2)
@@ -595,12 +782,18 @@ test("Excel worker skips a database-rejected row and saves the other rows in the
     assert.equal(await Customer.countDocuments({ branch: "Tally", branchId: cametBranch._id }), 2)
     const camet = await (await fetch(`${base}/report?search=Camet`, { headers })).json()
     assert.equal(camet.data.length, 2)
-    const downloadResponse = await fetch(`${url}/${job.id}/skipped-export`, { headers })
-    assert.equal(downloadResponse.status, 200)
-    const download = await downloadResponse.json()
-    assert.deepEqual(download.issues.map(issue => issue.row), [7, 9])
-    assert.match(download.issues[0].reason, /uniqueness rule/)
-    assert.deepEqual(download.rows[0], { row: 7, values: ["Conflicting customer", "shared@example.com"] })
+    const firstPage = await (await fetch(`${base}/report?branch=Tally&limit=1`, { headers })).json()
+    assert.equal(firstPage.data.length, 1)
+    assert.equal(firstPage.matchingTotal, 2)
+    assert.equal(firstPage.total, 3)
+    const nextPage = await (await fetch(`${base}/report?branch=Tally&limit=1&after=${firstPage.nextCursor}`, { headers })).json()
+    assert.equal(nextPage.data.length, 1)
+    assert.equal(nextPage.matchingTotal, 2)
+    assert.equal(nextPage.nextCursor, null)
+    const download = job.skippedExport
+    assert.deepEqual(download.rows.map(row => row.row), [7, 9])
+    assert.match(download.rows[0].reason, /uniqueness rule/)
+    assert.deepEqual(download.rows[0].values, ["Conflicting customer", "shared@example.com"])
   } finally {
     await Customer.collection.dropIndex(index)
   }
@@ -616,7 +809,7 @@ test("invalid records and checksum failures never become eligible for processing
   assert.equal(mismatch.status, 422)
   assert.equal(await processNextTallyImport(), false)
   assert.throws(() => normalizeTallyRecord(record("x", { sourceCompanyId: "spoof" }), 1), /unsupported field/)
-  assert.throws(() => normalizeTallyRecord(record("", {}), 1), /Tallyserialno/)
+  assert.equal(normalizeTallyRecord(record(""), 1).Tallyserialno, "")
   assert.throws(() => normalizeTallyRecord(record("bad-gst", { Gstno: 123 }), 1), /Gstno must be a string/)
   assert.throws(() => normalizeTallyRecord(record("bad-state", { State: 123 }), 1), /State must be a string/)
   assert.throws(() => normalizeTallyRecord(record("bad-country", { Country: "x".repeat(151) }), 1), /Country exceeds 150/)
@@ -722,7 +915,26 @@ test("admin report uses scoped cursors, serial filter and denies ordinary users"
   assert.equal((await fetch(`${base}/report?after=invalid`, { headers })).status, 400)
   const jobs = await (await fetch(`${base}/report/imports`, { headers })).json()
   assert.equal(jobs.data[0].status, "completed")
+  const recentJobs = await TallyImport.insertMany(Array.from({ length: 6 }, (_, index) => ({
+    sourceCompanyId: "camet-tally", requestId: `activity-${index}`, checksum: "0".repeat(64),
+    generation: 1, status: "completed", active: false, createdAt: new Date(Date.now() + 1000 + index),
+  })))
+  const recentActivity = await (await fetch(`${base}/report/imports`, { headers })).json()
+  assert.deepEqual(recentActivity.data.map(job => job.id), recentJobs.slice(1).reverse().map(job => String(job._id)))
   const foreign = await TallyImport.create({ sourceCompanyId: "other-company", requestId: "foreign", checksum: "0".repeat(64), generation: 1, status: "completed", active: false })
   assert.equal((await fetch(`${base}/integration/imports/${foreign._id}`, { headers: { "X-Tally-API-Key": key } })).status, 404)
   assert.equal((await (await fetch(`${base}/report`, { headers })).json()).data.length, 3)
+  await Customer.collection.insertMany([
+    { sourceCompanyId: "camet-tally", name: "Legacy GST", branch: "Tally", gstNo: "32ABCDE1234F1Z5" },
+    { sourceCompanyId: "camet-tally", name: "GST in TIN", branch: "Tally", tin: "32ABCDE1234F1Z5" },
+    { sourceCompanyId: "camet-tally", name: "TIN only", branch: "Tally", tin: "32123456789", Gstno: " " },
+  ])
+  const withGst = await (await fetch(`${base}/report?gst=with&branch=Tally&limit=1`, { headers })).json()
+  assert.equal(withGst.total, 6)
+  assert.equal(withGst.matchingTotal, 4)
+  assert.ok(withGst.nextCursor)
+  const withoutGst = await (await fetch(`${base}/report?gst=without&branch=Tally`, { headers })).json()
+  assert.equal(withoutGst.matchingTotal, 2)
+  assert.deepEqual(withoutGst.data.map(row => row.Customer).sort(), ["Customer three", "TIN only"])
+  assert.equal((await fetch(`${base}/report?gst=unknown`, { headers })).status, 400)
 })

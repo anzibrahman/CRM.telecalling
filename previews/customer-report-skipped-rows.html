@@ -1,0 +1,65 @@
+<div id="crm-report-preview">
+  <section class="report" inert aria-label="Customer Detail report">
+    <header><h2>Customer Detail</h2><span class="search"><i data-lucide="search" aria-hidden="true"></i>Search name, phone, email, serial or branch</span></header>
+    <div class="toolbar">
+      <div>Branch<span>All branches ▾</span></div>
+      <div>Start from<span>First Tally serial no.</span></div>
+      <div>End to<span>Last Tally serial no.</span></div>
+      <div>Allocated to<span>Select staff ▾</span></div>
+      <button type="button" class="solid">Allocate</button>
+      <button type="button" class="import"><i data-lucide="download" aria-hidden="true"></i>Import</button>
+    </div>
+    <p>Excel import completed. 98 rows processed · 2 skipped.</p>
+    <p class="total">Total unallocated customers · 98</p>
+    <div class="table"><table>
+      <thead><tr><th scope="col">Sl. No.</th><th scope="col">Name</th><th scope="col">Branch</th><th scope="col">Address</th><th scope="col">Mobile</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>Lotus Office Supplies</td><td>Camet (Tally)</td><td>Palayam</td><td>90000 00001</td></tr>
+        <tr><td>2</td><td>Orchid Electricals</td><td>Accuanet (Marg)</td><td>Chalai</td><td>90000 00002</td></tr>
+        <tr><td>3</td><td>Harbour Traders</td><td>Accuanet (Marg)</td><td>Vazhuthacaud</td><td>90000 00003</td></tr>
+        <tr><td>4</td><td>Cedar Agencies</td><td>Camet (Tally)</td><td>Peroorkada</td><td>90000 00004</td></tr>
+      </tbody>
+    </table></div>
+    <footer><span>‹ &nbsp; Page 1/1 &nbsp; ›</span><span>▸ Sync activity</span></footer>
+  </section>
+  <div class="overlay">
+    <section class="popup" role="dialog" aria-labelledby="crm-preview-dialog-title">
+      <h3 id="crm-preview-dialog-title">2 skipped Excel rows</h3>
+      <div class="actions" inert>
+        <button type="button">Close</button>
+        <button type="button" class="solid"><i data-lucide="download" aria-hidden="true"></i>Download Excel</button>
+      </div>
+    </section>
+  </div>
+</div>
+<style>
+  #crm-report-preview { position:relative; font:13px/1.45 system-ui,sans-serif; color:light-dark(#0f172a,#e2e8f0); background:light-dark(#add8e6,#192f3e); }
+  #crm-report-preview .report { padding:16px; }
+  #crm-report-preview header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+  #crm-report-preview h2 { margin:0; font-size:18px; text-transform:uppercase; letter-spacing:.04em; }
+  #crm-report-preview .search, #crm-report-preview .toolbar, #crm-report-preview .table, #crm-report-preview button, #crm-report-preview .popup { background:light-dark(#fff,#182332); border:1px solid light-dark(#d5dde6,#3b4d62); border-radius:8px; }
+  #crm-report-preview .search { display:flex; align-items:center; gap:6px; padding:6px 10px; }
+  #crm-report-preview .toolbar { display:flex; align-items:end; flex-wrap:wrap; gap:8px; padding:10px; }
+  #crm-report-preview .toolbar div { font-weight:600; }
+  #crm-report-preview .toolbar div span { display:block; border:1px solid light-dark(#cbd5e1,#475569); border-radius:7px; margin-top:3px; padding:5px 8px; font-weight:400; }
+  #crm-report-preview button { display:inline-flex; align-items:center; gap:6px; padding:6px 10px; font:inherit; color:inherit; }
+  #crm-report-preview .solid { background:light-dark(#1d4ed8,#2563eb); border-color:transparent; color:#fff; font-weight:600; }
+  #crm-report-preview .import { margin-inline-start:auto; }
+  #crm-report-preview .report p { margin:10px 0; }
+  #crm-report-preview .total { font-weight:600; }
+  #crm-report-preview .table { overflow:hidden; }
+  #crm-report-preview table { width:100%; border-collapse:collapse; text-align:left; }
+  #crm-report-preview th, #crm-report-preview td { padding:9px 10px; border-bottom:1px solid light-dark(#edf2f7,#314156); }
+  #crm-report-preview th { background:light-dark(#f1f5f9,#243449); }
+  #crm-report-preview footer { display:grid; gap:8px; padding:8px 0 0; }
+  #crm-report-preview footer span:first-child { justify-self:center; }
+  #crm-report-preview .overlay { position:absolute; inset:0; display:grid; place-items:center; padding:16px; background:#0f172a80; }
+  #crm-report-preview .popup { box-sizing:border-box; width:min(100%,384px); padding:20px; border-radius:12px; box-shadow:0 16px 30px #0f172a40; }
+  #crm-report-preview h3 { margin:0; font-size:16px; font-weight:600; }
+  #crm-report-preview .actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:16px; }
+  #crm-report-preview .actions button { padding:8px 12px; }
+  @media (max-width:520px) {
+    #crm-report-preview th, #crm-report-preview td { padding:6px; }
+    #crm-report-preview th:nth-child(n+4), #crm-report-preview td:nth-child(n+4) { display:none; }
+  }
+</style>

@@ -27,6 +27,7 @@ const TallyCustomerSchema = new mongoose.Schema(
     syncGeneration: { type: Number, default: 0 },
     syncBatch: { type: Number, default: 0 },
     lastImportId: { type: mongoose.Schema.Types.ObjectId },
+    importMatchKey: String,
   },
   { timestamps: true, strict: "throw", collection: "tallyCustomers" }
 )
@@ -34,7 +35,7 @@ const TallyCustomerSchema = new mongoose.Schema(
 TallyCustomerSchema.index({ sourceCompanyId: 1, _id: 1 })
 TallyCustomerSchema.index(
   { sourceCompanyId: 1, name: 1, Mobilenumber: 1 },
-  { unique: true, name: "tally_customer_name_mobile", partialFilterExpression: { name: { $gt: "" } } }
+  { name: "tally_customer_legacy_name_mobile" }
 )
 
 // Retain the indexes for legacy serial-based imports.
@@ -42,17 +43,8 @@ TallyCustomerSchema.index({ sourceCompanyId: 1, Tallyserialno: 1, _id: 1 })
 
 // Database enforcement keeps repeat and concurrent syncs duplicate-safe.
 TallyCustomerSchema.index(
-  { sourceCompanyId: 1, Customer: 1, Tallyserialno: 1, Mobilenumber: 1 },
-  {
-    unique: true,
-    name: "tally_customer_match",
-    partialFilterExpression: {
-      sourceCompanyId: { $type: "string" },
-      Customer: { $type: "string" },
-      Tallyserialno: { $type: "string" },
-      Mobilenumber: { $type: "string" },
-    },
-  }
+  { sourceCompanyId: 1, importMatchKey: 1 },
+  { unique: true, name: "tally_customer_branch_identity", partialFilterExpression: { importMatchKey: { $type: "string" } } }
 )
 
 export default mongoose.model("TallyCustomer", TallyCustomerSchema)

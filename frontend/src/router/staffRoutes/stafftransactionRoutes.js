@@ -1,5 +1,6 @@
 import LeaveApplication from "../../components/primaryUser/LeaveApplication"
 import CallRegistration from "../../pages/primaryUser/register/CallRegistration"
+import AssignedCustomers from "../../pages/common/AssignedCustomers"
 import LeadAllocationTable from "../../pages/primaryUser/List/LeadAllocationTable"
 import LeadFollowUp from "../../pages/primaryUser/List/LeadFollowUp"
 // import ComingSoon from "../../pages/common/ComingSoon"
@@ -25,6 +26,8 @@ const stafftransactionsRoutes = [
   { path: "/staff/transaction/multiple-leads", component: MultipleLeadCreation },
 {path:"/staff/transaction/lead/leadClosed",component:LeadClosed},
   { path: "/staff/transaction/call-registration", component: CallRegistration },
+  { path: "/staff/transaction/call-list", component: AssignedCustomers },
+  { path: "/staff/reports/assigned-customers", component: AssignedCustomers },
   { path: "/staff/transaction/leave-application", component: LeaveApplication },
   {
     path: "/staff/transaction/lead/leadAllocation",
