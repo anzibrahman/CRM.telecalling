@@ -1,13 +1,15 @@
 import express from "express"
+import { randomUUID } from "node:crypto"
 import mongoose from "mongoose"
 import { getPincodeData } from "@optiwari.india/pincode-india"
 import authMiddleware from "../middleware/authMiddleware.js"
 import models from "../model/auth/authSchema.js"
 import Customer from "../model/secondaryUser/tallyCustomerSchema.js"
-import CustomerCall, { callOutcomes } from "../model/secondaryUser/customerCallSchema.js"
-import AssignCustomer from "../model/secondaryUser/assignCustomerSchema.js"
-import { TallyImport, TallyRejectedRow } from "../model/tallyImportSchema.js"
+import CustomerCall, { callOutcomeGroups, callOutcomes, getCallStatus } from "../model/secondaryUser/customerCallSchema.js"
+import AssignCustomer, { callQueueScope, latestQueueCall, matchCallQueue } from "../model/secondaryUser/assignCustomerSchema.js"
+import { TallyImport } from "../model/tallyImportSchema.js"
 import { listExcelImportBranches, publicJob, stageTallyImport } from "../services/tallyImportService.js"
+import { saveImportBatch } from "../services/tallyWorker.js"
 import { tallyFields } from "../services/tallyRecords.js"
 import { INDIA_UTC_OFFSET_MS, TALLY_COMPANY } from "../config/tally.js"
 
@@ -15,6 +17,27 @@ const router = express.Router()
 const isId = value => typeof value === "string" && /^[a-f0-9]{24}$/i.test(value)
 const isSerial = value => typeof value === "string" && /^\d{1,200}$/.test(value)
 const numericSerialCollation = { locale: "en", numericOrdering: true }
+const reportBranches = ["Tally", "Marg"]
+function matchCallBranch(sourceCompanyId, branch) {
+  return [
+    { $lookup: {
+      from: Customer.collection.name, localField: "customerId", foreignField: "_id",
+      pipeline: [{ $match: { sourceCompanyId, branch } }, { $project: { _id: 1 } }],
+      as: "branchCustomer",
+    } },
+    { $match: { "branchCustomer.0": { $exists: true } } },
+  ]
+}
+const callOutcomeFilter = outcome => callOutcomeGroups[outcome]
+  ? { outcome: { $in: callOutcomeGroups[outcome] } }
+  : { $or: [{ outcome }, { selectedOutcome: outcome }] }
+const gstOptions = ["with", "without"]
+const gstFields = [
+  { Gstno: /\S/ },
+  { gstNo: /\S/ },
+  { tin: /^\s*\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\s*$/i },
+]
+const gstFilter = gst => gst === "with" ? { $or: gstFields } : { $nor: gstFields }
 router.use(authMiddleware)
 // The current integration is a single configured company and admin-only report.
 router.use(async (req, res, next) => {
@@ -37,15 +60,29 @@ router.use(async (req, res, next) => {
 router.get("/", async (req, res) => {
   try {
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50))
-    const filter = { sourceCompanyId: req.tallySourceCompanyId }
-    const { start, end } = req.query
+    const filter = {}
+    const pageFilter = {}
+    const { start, end, rowStart, rowEnd, branch, gst, allocation = "pending" } = req.query
+    if (!["pending", "all"].includes(allocation)) return res.status(400).json({ message: "Invalid allocation filter." })
+    if (branch !== undefined) {
+      if (!reportBranches.includes(branch)) return res.status(400).json({ message: "Invalid branch filter." })
+      filter.branch = branch
+    }
     const hasRange = start !== undefined || end !== undefined
+    const hasRowRange = rowStart !== undefined || rowEnd !== undefined
+    const firstRow = Number(rowStart)
+    const lastRow = Number(rowEnd)
+    if (hasRowRange && (hasRange || !isSerial(rowStart) || !isSerial(rowEnd) ||
+        !Number.isSafeInteger(firstRow) || !Number.isSafeInteger(lastRow) || firstRow < 1 || lastRow < firstRow)) {
+      return res.status(400).json({ message: "Enter a valid row-number range." })
+    }
+    const rowRange = hasRowRange ? [{ $skip: firstRow - 1 }, { $limit: lastRow - firstRow + 1 }] : []
     if (hasRange && (!isSerial(start) || !isSerial(end) || BigInt(start) > BigInt(end))) {
       return res.status(400).json({ message: "Enter a valid start and end serial number in ascending order." })
     }
     if (req.query.after) {
       if (typeof req.query.after !== "string" || !/^[a-f0-9]{24}$/i.test(req.query.after)) return res.status(400).json({ message: "Invalid cursor." })
-      filter._id = { $gt: new mongoose.Types.ObjectId(req.query.after) }
+      pageFilter._id = { $gt: new mongoose.Types.ObjectId(req.query.after) }
     }
     if (req.query.serial) {
       if (typeof req.query.serial !== "string" || req.query.serial.length > 200) return res.status(400).json({ message: "Invalid serial number." })
@@ -53,6 +90,10 @@ router.get("/", async (req, res) => {
     }
     if (hasRange) {
       filter.$and = [{ Tallyserialno: { $regex: /^\d+$/, $gte: start, $lte: end } }]
+    }
+    if (gst !== undefined) {
+      if (!gstOptions.includes(gst)) return res.status(400).json({ message: "Invalid GST filter." })
+      filter.$and = [...(filter.$and ?? []), gstFilter(gst)]
     }
     if (req.query.search !== undefined) {
       if (typeof req.query.search !== "string" || req.query.search.length > 100) {
@@ -74,23 +115,32 @@ router.get("/", async (req, res) => {
     // Keep GST visible for rows imported before the agreed field capitalization.
     projection.Gstno = { $ifNull: ["$Gstno", "$gstNo"] }
     const report = Customer.aggregate([
-      { $match: filter },
+      { $match: { sourceCompanyId: req.tallySourceCompanyId } },
       { $sort: { _id: 1 } },
       { $lookup: {
         from: AssignCustomer.collection.name, localField: "_id", foreignField: "_id",
         pipeline: [{ $match: { staffId: { $type: "objectId" } } }, { $project: { _id: 1 } }],
         as: "assignment",
       } },
-      { $match: { "assignment.0": { $exists: false } } },
-      { $limit: limit + 1 },
-      { $project: projection },
+      ...(allocation === "pending" ? [{ $match: { "assignment.0": { $exists: false } } }] : []),
+      { $facet: {
+        total: [{ $count: "count" }],
+        matches: [{ $match: filter }, ...rowRange, { $count: "count" }],
+        rows: [
+          { $match: filter },
+          ...rowRange,
+          { $match: pageFilter },
+          { $limit: limit + 1 },
+          { $project: { ...projection, isAllocated: { $gt: [{ $size: "$assignment" }, 0] } } },
+        ],
+      } },
     ])
     if (hasRange) report.collation(numericSerialCollation)
-    const rows = await report
+    const [{ rows, total, matches }] = await report
     const hasMore = rows.length > limit
     const data = rows.slice(0, limit)
     const nextCursor = hasMore ? String(data[data.length - 1]._id) : null
-    res.json({ data, nextCursor })
+    res.json({ data, nextCursor, total: total[0]?.count ?? 0, matchingTotal: matches[0]?.count ?? 0 })
   } catch { res.status(503).json({ message: "Report service is temporarily unavailable." }) }
 })
 function callSummaryDateRange(period, date) {
@@ -122,41 +172,101 @@ function callSummaryDateRange(period, date) {
   return { $gte: new Date(start.getTime() - INDIA_UTC_OFFSET_MS), $lt: new Date(end.getTime() - INDIA_UTC_OFFSET_MS) }
 }
 
+function currentAssignedCalls(sourceCompanyId, branch, staffIds) {
+  return [
+    ...(staffIds ? [{ $match: { staffId: { $in: staffIds } } }] : []),
+    { $lookup: {
+      from: Customer.collection.name, localField: "_id", foreignField: "_id",
+      pipeline: [{ $match: { sourceCompanyId, ...(branch ? { branch } : {}) } }, { $project: { _id: 1 } }],
+      as: "customer",
+    } },
+    { $match: { "customer.0": { $exists: true } } },
+    { $lookup: {
+      from: CustomerCall.collection.name, localField: "_id", foreignField: "customerId",
+      ...callQueueScope, pipeline: latestQueueCall, as: "latestCall",
+    } },
+    { $unwind: "$latestCall" },
+    { $replaceWith: { $mergeObjects: ["$latestCall", {
+      staffId: "$staffId", callStaffId: "$latestCall.staffId", createdAt: "$latestCall.latestAt",
+    }] } },
+  ]
+}
+
+function callsInPeriod(range) {
+  if (!range) return { $ifNull: ["$callCount", 1] }
+  const day = date => new Date(date.getTime() + INDIA_UTC_OFFSET_MS).toISOString().slice(0, 10)
+  return { $cond: [
+    { $eq: ["$rollup", true] },
+    { $sum: { $map: {
+      input: { $filter: {
+        input: { $objectToArray: { $ifNull: ["$dailyCounts", {}] } },
+        cond: { $and: [{ $gte: ["$$this.k", day(range.$gte)] }, { $lt: ["$$this.k", day(range.$lt)] }] },
+      } },
+      in: "$$this.v",
+    } } },
+    { $cond: [{ $and: [{ $gte: ["$createdAt", range.$gte] }, { $lt: ["$createdAt", range.$lt] }] }, 1, 0] },
+  ] }
+}
+
 router.get("/call-summary", async (req, res) => {
   try {
-    const { period = "all", date } = req.query
-    const pipeline = []
-    if (period !== "all") {
-      const range = callSummaryDateRange(period, date)
-      if (!range) return res.status(400).json({ message: "Choose a valid date filter." })
-      pipeline.push({ $match: { createdAt: range } })
-    }
-    pipeline.push({ $group: { _id: { staffId: "$staffId", outcome: "$outcome" }, count: { $sum: 1 } } })
-    const [staff, counts, assignments] = await Promise.all([
-      models.Staff.find().select("name").sort({ name: 1, _id: 1 }).lean(),
-      CustomerCall.aggregate(pipeline),
+    const { period = "all", date, branch } = req.query
+    if (branch !== undefined && !reportBranches.includes(branch)) return res.status(400).json({ message: "Invalid branch filter." })
+    const range = period === "all" ? null : callSummaryDateRange(period, date)
+    if (period !== "all" && !range) return res.status(400).json({ message: "Choose a valid date filter." })
+    const [staff, counts, statuses, assignments] = await Promise.all([
+      models.Staff.find().select("name isVerified").sort({ name: 1, _id: 1 }).lean(),
+      CustomerCall.aggregate([
+        ...(branch ? matchCallBranch(req.tallySourceCompanyId, branch) : []),
+        { $group: { _id: "$staffId", count: { $sum: callsInPeriod(range) } } },
+      ]),
+      AssignCustomer.aggregate([
+        ...currentAssignedCalls(req.tallySourceCompanyId, branch),
+        ...(range ? [{ $match: { createdAt: range } }] : []),
+        { $group: { _id: { staffId: "$staffId", outcome: "$outcome" }, count: { $sum: 1 } } },
+      ]),
       AssignCustomer.aggregate([
         { $lookup: {
           from: Customer.collection.name, localField: "_id", foreignField: "_id",
-          pipeline: [{ $match: { sourceCompanyId: req.tallySourceCompanyId } }, { $project: { _id: 1 } }],
+          pipeline: [{ $match: { sourceCompanyId: req.tallySourceCompanyId, ...(branch ? { branch } : {}) } }, { $project: { _id: 1 } }],
           as: "customer",
         } },
         { $match: { "customer.0": { $exists: true } } },
-        { $group: { _id: "$staffId", count: { $sum: 1 } } },
+        { $lookup: {
+          from: CustomerCall.collection.name, localField: "_id", foreignField: "customerId",
+          ...callQueueScope,
+          pipeline: [matchCallQueue, { $limit: 1 }, { $project: { _id: 1 } }],
+          as: "call",
+        } },
+        { $group: {
+          _id: "$staffId",
+          count: { $sum: 1 },
+          pending: { $sum: { $cond: [{ $eq: [{ $size: "$call" }, 0] }, 1, 0] } },
+        } },
       ]),
     ])
-    const assignedCounts = new Map(assignments.map(({ _id, count }) => [String(_id), count]))
-    const staffRows = new Map(staff.map(member => [
-      String(member._id), { ...member, assignedCount: assignedCounts.get(String(member._id)) ?? 0, total: 0, outcomes: {} },
-    ]))
-    const totals = { total: 0, outcomes: {} }
-    for (const { _id: { staffId, outcome }, count } of counts) {
+    const assignmentsByStaff = new Map(assignments.map(row => [String(row._id), row]))
+    const staffRows = new Map(staff.map(member => {
+      const id = String(member._id)
+      const assignment = assignmentsByStaff.get(id)
+      return [id, {
+        ...member, assignedCount: assignment?.count ?? 0, pendingCount: assignment?.pending ?? 0, total: 0, outcomes: {},
+      }]
+    }))
+    const pending = [...staffRows.values()].reduce((sum, row) => sum + row.pendingCount, 0)
+    const totals = { total: 0, pending, outcomes: {} }
+    for (const { _id, count } of counts) {
+      const row = staffRows.get(String(_id))
+      if (!row) continue
+      row.total = count
+      totals.total += count
+    }
+    for (const { _id: { staffId, outcome }, count } of statuses) {
       const row = staffRows.get(String(staffId))
       if (!row) continue
-      row.total += count
-      row.outcomes[outcome] = count
-      totals.total += count
-      totals.outcomes[outcome] = (totals.outcomes[outcome] || 0) + count
+      const status = getCallStatus(outcome)
+      row.outcomes[status] = (row.outcomes[status] || 0) + count
+      totals.outcomes[status] = (totals.outcomes[status] || 0) + count
     }
     res.json({ staff: [...staffRows.values()], totals })
   } catch {
@@ -166,25 +276,31 @@ router.get("/call-summary", async (req, res) => {
 
 router.get("/staff", async (req, res) => {
   try {
-    const data = await models.Staff.find().select("name").sort({ name: 1, _id: 1 }).lean()
+    const data = await models.Staff.find({ isVerified: true }).select("name").sort({ name: 1, _id: 1 }).lean()
     res.json({ data })
   } catch { res.status(503).json({ message: "Unable to load staff." }) }
 })
 
 router.get("/call-summary/details", async (req, res) => {
-  const { staffId, outcome, before, period = "all", date } = req.query
+  const { staffId, outcome, before, period = "all", date, branch } = req.query
   const range = period === "all" ? null : callSummaryDateRange(period, date)
   if ((staffId !== undefined && !isId(staffId)) || (before !== undefined && !isId(before)) ||
+      (branch !== undefined && !reportBranches.includes(branch)) ||
       (outcome !== undefined && !callOutcomes.includes(outcome)) || (period !== "all" && !range)) {
     return res.status(400).json({ message: "Invalid call summary filter." })
   }
   try {
-    const calls = await CustomerCall.find({
-      ...(staffId ? { staffId } : {}),
-      ...(outcome ? { outcome } : {}),
-      ...(range ? { createdAt: range } : {}),
-      ...(before ? { _id: { $lt: before } } : {}),
-    }).select("customerId staffId outcome remarks followUpDate createdAt").sort({ _id: -1 }).limit(51).lean()
+    const calls = await AssignCustomer.aggregate([
+      ...currentAssignedCalls(req.tallySourceCompanyId, branch, staffId ? [new mongoose.Types.ObjectId(staffId)] : undefined),
+      { $match: {
+        ...(outcome ? callOutcomeFilter(outcome) : {}),
+        ...(range ? { createdAt: range } : {}),
+        ...(before ? { _id: { $lt: new mongoose.Types.ObjectId(before) } } : {}),
+      } },
+      { $sort: { _id: -1 } },
+      { $limit: 51 },
+      { $project: { dailyCounts: 0 } },
+    ])
     const page = calls.slice(0, 50)
     const ids = page.map(call => call.customerId)
     const [customers, assignments] = await Promise.all([
@@ -197,8 +313,11 @@ router.get("/call-summary/details", async (req, res) => {
     res.json({
       data: page.map(call => {
         const customer = customerById.get(String(call.customerId))
+        const outcome = getCallStatus(call.outcome)
         return {
           ...call,
+          outcome,
+          selectedOutcome: call.selectedOutcome ?? (outcome !== call.outcome ? call.outcome : undefined),
           customerName: customer?.name || customer?.Customer || customer?.Contactperson || "Customer unavailable",
           assignment: customer ? assignmentById.get(String(call.customerId)) : undefined,
         }
@@ -211,40 +330,50 @@ router.get("/call-summary/details", async (req, res) => {
 })
 
 router.patch("/call-summary/reassign", async (req, res) => {
-  const { fromStaffId, toStaffId, outcome, period = "all", date, callIds } = req.body || {}
+  const { fromStaffId, toStaffId, outcome, period = "all", date, callIds, branch, mode, transferId = randomUUID() } = req.body || {}
   const range = period === "all" ? null : callSummaryDateRange(period, date)
-  if (!isId(fromStaffId) || !isId(toStaffId) || fromStaffId.toLowerCase() === toStaffId.toLowerCase() ||
+  if (!isId(toStaffId) || (fromStaffId !== undefined && (!isId(fromStaffId) || fromStaffId.toLowerCase() === toStaffId.toLowerCase())) ||
+      (!fromStaffId && !mode) ||
+      typeof transferId !== "string" || !/^[a-f0-9-]{36}$/i.test(transferId) ||
+      (mode !== undefined && !["same", "fresh"].includes(mode)) ||
+      (branch !== undefined && !reportBranches.includes(branch)) ||
       (outcome !== undefined && !callOutcomes.includes(outcome)) || (period !== "all" && !range) ||
       (callIds !== undefined && (!Array.isArray(callIds) || !callIds.length || !callIds.every(isId)))) {
     return res.status(400).json({ message: "Choose a source staff member, a destination, and valid calls." })
   }
   try {
-    if (!await models.Staff.exists({ _id: toStaffId })) {
-      return res.status(404).json({ message: "Destination staff member was not found." })
+    if (!await models.Staff.exists({ _id: toStaffId, isVerified: true })) {
+      return res.status(404).json({ message: "Choose an active destination staff member." })
     }
-    const filter = {
-      staffId: fromStaffId,
-      ...(outcome ? { outcome } : {}),
-      ...(range ? { createdAt: range } : {}),
-      ...(callIds ? { _id: { $in: callIds } } : {}),
-    }
+    const sources = await models.Staff.distinct("_id", {
+      isVerified: true, _id: fromStaffId ?? { $ne: toStaffId },
+    })
+    if (fromStaffId && !sources.length) return res.status(404).json({ message: "Choose an active source staff member." })
+    const queueSince = new Date()
     let reassigned = 0
-    await CustomerCall.find(filter).select("customerId").lean().cursor().eachAsync(async batch => {
-      const customers = await Customer.find({
-        _id: { $in: batch.map(call => call.customerId) }, sourceCompanyId: req.tallySourceCompanyId,
-      }).select("_id").lean()
-      if (!customers.length) return
-      const customerIds = new Set(customers.map(customer => String(customer._id)))
-      const ids = batch.filter(call => customerIds.has(String(call.customerId))).map(call => call._id)
-      // Update ownership first so unfinished call updates can be retried with the same selection.
-      await AssignCustomer.bulkWrite(customers.map(({ _id }) => ({
+    await AssignCustomer.aggregate([
+      ...currentAssignedCalls(req.tallySourceCompanyId, branch, sources),
+      { $match: {
+        ...(outcome ? callOutcomeFilter(outcome) : {}),
+        ...(range ? { createdAt: range } : {}),
+        ...(callIds ? { _id: { $in: callIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}),
+      } },
+      { $project: { customerId: 1, staffId: 1 } },
+    ]).cursor({ batchSize: 250 }).eachAsync(async batch => {
+      const result = await AssignCustomer.bulkWrite(batch.map(call => ({
         updateOne: {
-          filter: { _id },
-          update: { $set: { staffId: toStaffId, assignedBy: req.owner.userId } },
-          upsert: true,
+          filter: { _id: call.customerId, staffId: call.staffId },
+          update: {
+            $set: {
+              staffId: toStaffId, callQueueSince: queueSince,
+              queueFromStaffId: call.staffId, queueTransferId: transferId,
+              ...(mode !== "fresh" ? { carriedCallId: call._id } : {}),
+            },
+            ...(mode === "fresh" ? { $unset: { carriedCallId: 1 } } : {}),
+          },
+          timestamps: false,
         },
       })))
-      const result = await CustomerCall.updateMany({ ...filter, _id: { $in: ids } }, { $set: { staffId: toStaffId } })
       reassigned += result.modifiedCount
     }, { batchSize: 250 })
     res.json({ reassigned })
@@ -254,8 +383,10 @@ router.patch("/call-summary/reassign", async (req, res) => {
 })
 
 router.post("/assign", async (req, res) => {
-  const { start, end, customerIds = [], staffId } = req.body || {}
-  if (!isId(staffId) || !Array.isArray(customerIds) || !customerIds.every(isId)) {
+  const { start, end, customerIds = [], staffId, branch, gst, pendingOnly = false } = req.body || {}
+  if (!isId(staffId) || !Array.isArray(customerIds) || !customerIds.every(isId) ||
+      (branch !== undefined && !reportBranches.includes(branch)) || (gst !== undefined && !gstOptions.includes(gst)) ||
+      typeof pendingOnly !== "boolean") {
     return res.status(400).json({ message: "Select a staff member and valid customers." })
   }
   const selectors = []
@@ -270,23 +401,31 @@ router.post("/assign", async (req, res) => {
 
   let assigned = 0
   try {
-    if (!await models.Staff.exists({ _id: staffId })) {
-      return res.status(404).json({ message: "Staff member was not found." })
+    if (!await models.Staff.exists({ _id: staffId, isVerified: true })) {
+      return res.status(404).json({ message: "Select an active staff member." })
     }
-    const customers = Customer.find({ sourceCompanyId: req.tallySourceCompanyId, $or: selectors })
+    const customers = Customer.find({
+      sourceCompanyId: req.tallySourceCompanyId, ...(branch ? { branch } : {}),
+      ...(gst ? { $and: [gstFilter(gst)] } : {}), $or: selectors,
+    })
       .collation(numericSerialCollation)
       .select("_id").sort({ _id: 1 }).lean().cursor()
     await customers.eachAsync(async batch => {
-      await AssignCustomer.bulkWrite(batch.map(({ _id }) => ({
+      const assignment = { staffId, assignedBy: req.owner.userId }
+      const now = new Date()
+      const result = await AssignCustomer.bulkWrite(batch.map(({ _id }) => ({
         updateOne: {
           filter: { _id },
-          update: { $set: { staffId, assignedBy: req.owner.userId } },
+          update: pendingOnly
+            ? { $setOnInsert: { ...assignment, createdAt: now, updatedAt: now } }
+            : { $set: assignment },
+          ...(pendingOnly ? { timestamps: false } : {}),
           upsert: true,
         },
       })))
-      assigned += batch.length
+      assigned += pendingOnly ? result.upsertedCount : batch.length
     }, { batchSize: 500 })
-    if (!assigned) return res.status(404).json({ message: "No matching customers found." })
+    if (!assigned) return res.status(404).json({ message: pendingOnly ? "No matching pending customers found." : "No matching customers found." })
     res.json({ assigned })
   } catch {
     res.status(503).json({ message: "Allocation could not finish. Retry the same selection to complete it." })
@@ -358,41 +497,13 @@ router.post("/imports", (req, res) => {
   }
   req.tallyIntegration = { sourceCompanyId: req.tallySourceCompanyId }
   return stageTallyImport(req, res, [Buffer.from(JSON.stringify(req.body))], {
-    enrichRecord: enrichExcelCustomer, rowNumbers: rowNumbers ?? [], exportColumns, branchId,
+    enrichRecord: enrichExcelCustomer, rowNumbers: rowNumbers ?? [], exportColumns, branchId, saveBatch: saveImportBatch,
   })
-})
-
-router.get("/imports/:id/skipped-export", async (req, res) => {
-  const { id } = req.params
-  if (!isId(id)) return res.status(400).json({ message: "Invalid import ID." })
-  try {
-    const job = await TallyImport.findOne({ _id: id, sourceCompanyId: req.tallySourceCompanyId })
-      .select("skippedExportHeaders skippedRows").lean()
-    if (!job?.skippedExportHeaders?.length) return res.status(404).json({ message: "No downloadable rows are available for this import." })
-    const issues = (job.skippedRows ?? []).sort((first, second) => first.row - second.row)
-    const rows = await TallyRejectedRow.find({ jobId: id, row: { $in: issues.map(issue => issue.row) } })
-      .select("row values -_id").sort({ row: 1 }).lean()
-    res.json({ headers: job.skippedExportHeaders, rows, issues })
-  } catch {
-    res.status(503).json({ message: "Unable to download skipped rows." })
-  }
-})
-
-router.get("/imports/:id/skipped-rows", async (req, res) => {
-  const { id } = req.params
-  if (!isId(id)) return res.status(400).json({ message: "Invalid import ID." })
-  try {
-    const job = await TallyImport.findOne({ _id: id, sourceCompanyId: req.tallySourceCompanyId }).select("skippedRows").lean()
-    if (!job) return res.status(404).json({ message: "Import was not found." })
-    res.json({ data: (job.skippedRows ?? []).sort((first, second) => first.row - second.row) })
-  } catch {
-    res.status(503).json({ message: "Unable to load skipped rows." })
-  }
 })
 
 router.get("/imports", async (req, res) => {
   try {
-    const jobs = await TallyImport.find({ sourceCompanyId: req.tallySourceCompanyId }).select("-skippedRows").sort({ createdAt: -1 }).limit(10).lean()
+    const jobs = await TallyImport.find({ sourceCompanyId: req.tallySourceCompanyId }).select("-skippedRows").sort({ createdAt: -1, _id: -1 }).limit(5).lean()
     res.json({ data: jobs.map(publicJob) })
   } catch { res.status(503).json({ message: "Report service is temporarily unavailable." }) }
 })

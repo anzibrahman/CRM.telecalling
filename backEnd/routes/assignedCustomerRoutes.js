@@ -2,15 +2,17 @@ import express from "express"
 import mongoose from "mongoose"
 import authMiddleware from "../middleware/authMiddleware.js"
 import models from "../model/auth/authSchema.js"
-import AssignCustomer from "../model/secondaryUser/assignCustomerSchema.js"
+import AssignCustomer, { callQueueScope, latestQueueCall } from "../model/secondaryUser/assignCustomerSchema.js"
 import Customer from "../model/secondaryUser/tallyCustomerSchema.js"
-import CustomerCall, { callOutcomes } from "../model/secondaryUser/customerCallSchema.js"
+import CustomerCall, { callOutcomeGroups, callOutcomes, getCallStatus } from "../model/secondaryUser/customerCallSchema.js"
 import { INDIA_UTC_OFFSET_MS, TALLY_COMPANY } from "../config/tally.js"
 
 const router = express.Router()
 const isId = value => typeof value === "string" && /^[a-f0-9]{24}$/i.test(value)
 const pageSize = 50
 const noCallsOutcome = "Not Yet Called"
+const noFollowUpDate = new Date(8_640_000_000_000_000)
+const callCursorPattern = /^(-?\d{1,16}):([a-f0-9]{24})$/i
 const customerFields = "_id Customer Company Contactperson Mobilenumber ContactNumber Emailid Address address2 address3 location State Pincode Tallyserialno"
 
 router.use(authMiddleware, async (req, res, next) => {
@@ -30,6 +32,7 @@ router.get("/", async (req, res) => {
   if (outcome !== undefined && outcome !== noCallsOutcome && !callOutcomes.includes(outcome)) {
     return res.status(400).json({ message: "Invalid customer outcome." })
   }
+  const matchingOutcomes = callOutcomeGroups[outcome] ?? [outcome]
   try {
     const staffId = new mongoose.Types.ObjectId(req.owner.userId)
     const [{ page, counts }] = await AssignCustomer.aggregate([
@@ -45,19 +48,19 @@ router.get("/", async (req, res) => {
       { $unwind: "$customer" },
       { $lookup: {
         from: CustomerCall.collection.name, localField: "_id", foreignField: "customerId",
+        ...callQueueScope,
         pipeline: [
-          { $sort: { _id: -1 } },
-          { $limit: 1 },
-          { $project: { outcome: 1, remarks: 1, followUpDate: 1 } },
+          ...latestQueueCall,
+          { $project: { outcome: 1, selectedOutcome: 1, remarks: 1, followUpDate: 1 } },
         ],
         as: "latestCall",
       } },
-      { $set: { outcome: { $ifNull: [{ $first: "$latestCall.outcome" }, noCallsOutcome] } } },
+      { $set: { outcome: { $ifNull: [{ $first: "$latestCall.selectedOutcome" }, { $first: "$latestCall.outcome" }, noCallsOutcome] } } },
       { $facet: {
         counts: [{ $group: { _id: "$outcome", count: { $sum: 1 } } }],
         page: [
           { $match: {
-            ...(outcome ? { outcome } : {}),
+            ...(outcome ? { outcome: { $in: matchingOutcomes } } : {}),
             ...(after ? { _id: { $gt: new mongoose.Types.ObjectId(after) } } : {}),
           } },
           { $sort: { _id: 1 } },
@@ -68,9 +71,17 @@ router.get("/", async (req, res) => {
     ])
     const customers = page.slice(0, pageSize)
     for (const customer of customers) customer.Customer = customer.name || customer.Customer
-    const outcomeCounts = Object.fromEntries(counts.map(row => [row._id, row.count]))
-    const total = outcome ? (outcomeCounts[outcome] ?? 0) : counts.reduce((sum, row) => sum + row.count, 0)
-    res.json({ data: customers, total, outcomeCounts, outcomes: callOutcomes, nextCursor: page.length > pageSize ? customers.at(-1)._id : null })
+    const outcomeCounts = {}
+    let total = 0
+    for (const { _id, count } of counts) {
+      const tile = getCallStatus(_id)
+      outcomeCounts[tile] = (outcomeCounts[tile] ?? 0) + count
+      if (!outcome || matchingOutcomes.includes(_id)) total += count
+    }
+    res.json({
+      data: customers, total, outcomeCounts, outcomes: callOutcomes, outcomeGroups: callOutcomeGroups,
+      nextCursor: page.length > pageSize ? customers.at(-1)._id : null,
+    })
   } catch {
     res.status(503).json({ message: "Unable to load your assigned customers." })
   }
@@ -78,11 +89,25 @@ router.get("/", async (req, res) => {
 
 router.get("/calls", async (req, res) => {
   const { outcome, before } = req.query
+  const cursor = typeof before === "string" ? callCursorPattern.exec(before) : null
   if ((outcome !== undefined && !callOutcomes.includes(outcome)) ||
-      (before !== undefined && (!outcome || !isId(before)))) {
+      (before !== undefined && (!outcome || (!cursor && !isId(before))))) {
     return res.status(400).json({ message: "Invalid call history filter." })
   }
   try {
+    let afterCursor = []
+    if (before) {
+      const legacyCall = cursor ? null : await CustomerCall.findById(before).select("followUpDate").lean()
+      const date = cursor ? new Date(Number(cursor[1])) : legacyCall?.followUpDate ?? noFollowUpDate
+      if ((!cursor && !legacyCall) || !Number.isFinite(date.getTime())) {
+        return res.status(400).json({ message: "Invalid call history cursor." })
+      }
+      const id = new mongoose.Types.ObjectId(cursor?.[2] ?? before)
+      afterCursor = [{ $match: { $or: [
+        { followUpSort: { $gt: date } },
+        { followUpSort: date, "calls._id": { $lt: id } },
+      ] } }]
+    }
     const staffId = new mongoose.Types.ObjectId(req.owner.userId)
     const [{ counts, calls }] = await AssignCustomer.aggregate([
       { $match: { staffId } },
@@ -94,7 +119,8 @@ router.get("/calls", async (req, res) => {
       { $unwind: "$customer" },
       { $lookup: {
         from: CustomerCall.collection.name, localField: "_id", foreignField: "customerId",
-        pipeline: [{ $project: { outcome: 1, createdAt: 1, followUpDate: 1, remarks: 1 } }],
+        ...callQueueScope,
+        pipeline: [...latestQueueCall, { $project: { outcome: { $ifNull: ["$selectedOutcome", "$outcome"] }, createdAt: "$latestAt", followUpDate: 1, remarks: 1, softwareTrade: 1, currentSoftware: 1, serialNumber: 1 } }],
         as: "calls",
       } },
       { $unwind: "$calls" },
@@ -102,24 +128,27 @@ router.get("/calls", async (req, res) => {
         counts: [{ $group: { _id: "$calls.outcome", count: { $sum: 1 } } }],
         calls: [
           { $match: {
-            "calls.outcome": outcome ?? null,
-            ...(before ? { "calls._id": { $lt: new mongoose.Types.ObjectId(before) } } : {}),
+            "calls.outcome": outcome ? { $in: callOutcomeGroups[outcome] ?? [outcome] } : null,
           } },
-          { $sort: { "calls._id": -1 } },
+          { $set: { followUpSort: { $ifNull: ["$calls.followUpDate", noFollowUpDate] } } },
+          ...afterCursor,
+          { $sort: { followUpSort: 1, "calls._id": -1 } },
           { $limit: pageSize + 1 },
           { $project: {
             _id: "$calls._id", customerId: "$_id", outcome: "$calls.outcome",
             createdAt: "$calls.createdAt", followUpDate: "$calls.followUpDate", remarks: "$calls.remarks",
+            softwareTrade: "$calls.softwareTrade", currentSoftware: "$calls.currentSoftware", serialNumber: "$calls.serialNumber",
             customerName: { $ifNull: ["$customer.name", "$customer.Customer", "$customer.Contactperson", "Customer unavailable"] },
           } },
         ],
       } },
     ])
     const page = calls.slice(0, pageSize)
+    const last = page.at(-1)
     res.json({
       counts: Object.fromEntries(counts.map(row => [row._id, row.count])),
-      data: page,
-      nextCursor: calls.length > pageSize ? page.at(-1)._id : null,
+      data: page.map(call => ({ ...call, status: getCallStatus(call.outcome) })),
+      nextCursor: calls.length > pageSize ? `${(last.followUpDate ?? noFollowUpDate).getTime()}:${last._id}` : null,
     })
   } catch {
     res.status(503).json({ message: "Unable to load your call history." })
@@ -128,11 +157,19 @@ router.get("/calls", async (req, res) => {
 
 router.post("/:customerId/calls", async (req, res) => {
   const { customerId } = req.params
-  const { outcome, followUpDate = null, primeAttention = false, remarks = "" } = req.body || {}
-  if (!isId(customerId) || !callOutcomes.includes(outcome) || typeof primeAttention !== "boolean" ||
+  const { outcome } = req.body || {}
+  const status = getCallStatus(outcome)
+  const interested = status === "Interested"
+  const { followUpDate = null, remarks = "" } = outcome === "Not Interested" ? {} : req.body || {}
+  if (!isId(customerId) || !callOutcomes.includes(outcome) ||
       typeof remarks !== "string" || remarks.trim().length > 4000 ||
       (followUpDate !== null && (typeof followUpDate !== "string" || !Number.isFinite(Date.parse(followUpDate))))) {
     return res.status(400).json({ message: "Enter a valid call outcome, follow-up date and remarks." })
+  }
+  const { softwareTrade = "", currentSoftware = "", serialNumber = "" } = interested ? req.body : {}
+  if (interested && [[softwareTrade, 150], [currentSoftware, 200], [serialNumber, 200]]
+    .some(([value, limit]) => typeof value !== "string" || value.trim().length > limit)) {
+    return res.status(400).json({ message: "Enter valid trade, current software and serial number details." })
   }
   const staffId = req.owner.userId
   try {
@@ -147,8 +184,25 @@ router.post("/:customerId/calls", async (req, res) => {
     if (followUpDate && Date.parse(followUpDate) < nextDay.getTime() - INDIA_UTC_OFFSET_MS) {
       return res.status(400).json({ message: "Choose a follow-up date from the next calendar day onward (IST)." })
     }
-    const call = await CustomerCall.create({ customerId, staffId, outcome, followUpDate, primeAttention, remarks, createdAt })
-    res.status(201).json({ id: call._id })
+    const day = new Date(createdAt.getTime() + INDIA_UTC_OFFSET_MS).toISOString().slice(0, 10)
+    const filter = { customerId, staffId, rollup: true }
+    const update = {
+      $inc: { callCount: 1, [`dailyCounts.${day}`]: 1 },
+      $set: { outcome: status, followUpDate, remarks, lastCallAt: createdAt, ...(interested ? { softwareTrade, currentSoftware, serialNumber } : {}) },
+      $unset: {},
+    }
+    if (status !== outcome) update.$set.selectedOutcome = outcome
+    else update.$unset.selectedOutcome = 1
+    if (!interested) Object.assign(update.$unset, { softwareTrade: 1, currentSoftware: 1, serialNumber: 1 })
+    await CustomerCall.init()
+    let call
+    try {
+      call = await CustomerCall.findOneAndUpdate(filter, update, { upsert: true, new: true, runValidators: true })
+    } catch (error) {
+      if (error.code !== 11000) throw error
+      call = await CustomerCall.findOneAndUpdate(filter, update, { new: true, runValidators: true })
+    }
+    res.status(201).json({ id: call._id, tileOutcome: status })
   } catch {
     res.status(503).json({ message: "Unable to save call details." })
   }

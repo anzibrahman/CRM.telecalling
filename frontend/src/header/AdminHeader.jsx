@@ -1759,32 +1759,12 @@ export default function AdminHeader({
       {
         group: "Service",
         items: [
-          {
-            to: "/admin/reports/summary",
-            label: "Call Summary",
-            icon: FiPhoneCall
-          },
-          {
-            to: "/admin/reports/expiry-register",
-            label: "Expiry Register",
-            icon: FiCalendar
-          },
-          {
-            to: "/admin/reports/account-search",
-            label: "Account Search",
-            icon: FiSearch
-          },
-          {
-            to: "/admin/reports/customer-contacts",
-            label: "Customer Detail",
-            icon: FiClipboard
-          },
-          {
-            to: "/admin/reports/tally-call-summary",
-            label: "Customer Call Summary",
-            icon: FiClipboard
-          }
-        ]
+          { to: "/admin/reports/summary", label: "Call Summary", icon: FiPhoneCall },
+          { to: "/admin/reports/expiry-register", label: "Expiry Register", icon: FiCalendar },
+          { to: "/admin/reports/account-search", label: "Account Search", icon: FiSearch },
+          { to: "/admin/reports/customer-contacts", label: "Customer List", icon: FiClipboard },
+          { to: "/admin/reports/tally-call-summary", label: "Call List Summary", icon: FiClipboard },
+        ],
       },
       {
         group: "My Activities",

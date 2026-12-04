@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   TallyImport,
   TallyBatch,
-  TallyRejectedRow,
   TallySequence,
 } from "../model/tallyImportSchema.js";
 import Customer from "../model/secondaryUser/tallyCustomerSchema.js";
@@ -19,13 +18,23 @@ const importBranchName = /^(CAMET|ACCUANET)$/i;
 const httpError = (status, message) =>
   Object.assign(new Error(message), { status });
 let readiness;
+async function ensureCustomerIndexes() {
+  await Customer.createIndexes();
+  for (const name of ["tally_customer_name_mobile", "tally_customer_match"]) {
+    try {
+      await Customer.collection.dropIndex(name);
+    } catch (error) {
+      if (error.code !== 27) throw error;
+    }
+  }
+}
+
 export function ensureTallyIndexes() {
   if (!readiness) {
     readiness = Promise.all([
-      Customer.createIndexes(),
+      ensureCustomerIndexes(),
       TallyImport.createIndexes(),
       TallyBatch.createIndexes(),
-      TallyRejectedRow.createIndexes(),
     ]).catch((error) => {
       readiness = undefined;
       throw error;
@@ -47,7 +56,6 @@ export function publicJob(job) {
     error: job.error || null,
     skipped: job.skipped ?? 0,
     duplicateSkipped: job.duplicateSkipped ?? 0,
-    canDownloadSkipped: Boolean(job.skipped && job.skippedExportHeaders?.length),
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
   };
@@ -62,9 +70,15 @@ export function listExcelImportBranches() {
 }
 
 export async function stageTallyImport(req, res, bodyStream, excelImport) {
-  const { enrichRecord, rowNumbers: excelRows, exportColumns, branchId } = excelImport || {};
+  const { enrichRecord, rowNumbers: excelRows, exportColumns, branchId, saveBatch } = excelImport || {};
+  const skippedRows = [];
+  const skippedExport = () => ({
+    headers: exportColumns?.map(({ label }) => label) ?? [],
+    rows: [...skippedRows].sort((first, second) => first.row - second.row),
+  });
   let job;
   let published = false;
+  let keepAlive;
   try {
     const isJson = Boolean(req.is("application/json"));
     if (!isJson && !req.is("application/x-ndjson"))
@@ -141,29 +155,37 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
       importMethod: excelImport ? "excel" : "api",
     });
     const hash = createHash("sha256");
-    const skippedRows = [];
-    const rejectedRows = [];
     let pending = Buffer.alloc(0),
       records = [],
       batchExcelRows = [],
       count = 0,
+      processed = 0,
       batchCount = 0,
       bytes = 0,
       line = 0;
     const flush = async () => {
       if (!records.length) return;
-      await TallyBatch.create({
-        jobId: job._id,
-        sequence: batchCount++,
-        records,
-        ...(excelRows ? { excelRows: batchExcelRows } : {}),
-        expiresAt: new Date(Date.now() + RETENTION_MS),
-      });
+      if (excelImport) {
+        const skipped = await saveBatch({ excelRows: batchExcelRows }, records, { ...job.toObject(), nextBatch: batchCount });
+        skippedRows.push(...skipped);
+        processed += records.length - skipped.length;
+      } else {
+        await TallyBatch.create({
+          jobId: job._id,
+          sequence: batchCount,
+          records,
+          expiresAt: new Date(Date.now() + RETENTION_MS),
+        });
+      }
+      batchCount++;
       records = [];
       batchExcelRows = [];
       const result = await TallyImport.updateOne(
         { _id: job._id, status: "uploading" },
-        { $set: { total: count, batchCount, heartbeatAt: new Date() } },
+        { $set: {
+          total: count, batchCount, heartbeatAt: new Date(),
+          ...(excelImport ? { processed, nextBatch: batchCount } : {}),
+        } },
       );
       if (!result.matchedCount)
         throw httpError(
@@ -187,14 +209,8 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
           row,
           customer: typeof name === "string" ? name.trim().slice(0, 300) : "",
           reason: error.message.replace(/^Line \d+: /, ""),
+          values: exportValues(value),
         });
-        if (exportColumns) {
-          rejectedRows.push({
-            jobId: job._id,
-            row,
-            values: exportValues(value),
-          });
-        }
         return;
       }
       records.push(enrichRecord ? enrichRecord(record) : record);
@@ -241,27 +257,35 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
       if (pending.length > MAX_LINE)
         throw httpError(413, "A line exceeds 16 KiB.");
     }
-    if (excelRows) {
-      for (const [index, value] of req.body.data.entries()) await acceptRecord(value, index + 1);
-    } else if (jsonReader) await jsonReader.end();
-    else if (pending.length) await accept(pending);
-    if (!count && !skippedRows.length) throw httpError(422, "Upload contains no customer records.");
+    if (!excelRows) {
+      if (jsonReader) await jsonReader.end();
+      else if (pending.length) await accept(pending);
+    }
     const actualChecksum = hash.digest("hex");
     if (checksum && actualChecksum !== checksum)
       throw httpError(422, "Upload checksum does not match.");
+    if (excelRows) {
+      // Keep the original HTTP response open without persisting rejected rows.
+      res.set("Cache-Control", "no-store");
+      res.set("Content-Type", "application/json");
+      res.set("X-Accel-Buffering", "no");
+      keepAlive = setInterval(() => { if (!res.destroyed) res.write(" "); }, 10_000);
+      for (const [index, value] of req.body.data.entries()) await acceptRecord(value, index + 1);
+    }
+    if (!count && !skippedRows.length) throw httpError(422, "Upload contains no customer records.");
     await flush();
-    if (rejectedRows.length) await TallyRejectedRow.insertMany(rejectedRows);
+    const status = excelImport ? (count ? "completed" : "failed") : "queued";
     const queued = await TallyImport.findOneAndUpdate(
       { _id: job._id, status: "uploading" },
       {
         $set: {
-          status: count ? "queued" : "failed",
-          ...(count ? {} : { active: false, error: "No valid rows to import. Review the skipped rows and try again." }),
-          ...(skippedRows.length ? { skippedRows } : {}),
-          ...(exportColumns ? { skippedExportHeaders: exportColumns.map(({ label }) => label) } : {}),
+          status,
+          ...(excelImport ? { active: false, processed, nextBatch: batchCount } : {}),
+          ...(count ? {} : { error: "No valid rows to import. Review the skipped rows and try again." }),
           skipped: skippedRows.length,
+          duplicateSkipped: skippedRows.filter(row => row.duplicate).length,
           checksum: actualChecksum,
-          total: count,
+          total: excelImport ? processed : count,
           batchCount,
         },
       },
@@ -270,10 +294,11 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
     if (!queued)
       throw httpError(409, "Upload expired; retry with a new idempotency key.");
     published = true;
-    return res.status(202).json(publicJob(queued));
+    const result = { ...publicJob(queued), ...(excelImport ? { skippedExport: skippedExport() } : {}) };
+    if (res.headersSent) return res.end(JSON.stringify(result));
+    return res.status(excelImport ? 200 : 202).json(result);
   } catch (error) {
     if (job && !published) {
-      if (exportColumns) await TallyRejectedRow.deleteMany({ jobId: job._id }).catch(() => {});
       await TallyImport.updateOne(
         { _id: job._id, status: "uploading" },
         {
@@ -288,6 +313,13 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
       ).catch(() => {});
     }
     const status = error.code === 11000 ? 409 : error.status || 503;
+    if (res.headersSent) {
+      if (!res.destroyed) res.end(JSON.stringify({
+        id: job._id, status: "failed", skipped: skippedRows.length, skippedExport: skippedExport(),
+        error: "The import stopped before completing. Some earlier rows may have been saved.",
+      }));
+      return;
+    }
     if (!res.destroyed)
       res
         .status(status)
@@ -299,5 +331,7 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
                 ? error.message
                 : "Import service is temporarily unavailable.",
         });
+  } finally {
+    clearInterval(keepAlive);
   }
 }

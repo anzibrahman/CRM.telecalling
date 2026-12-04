@@ -21,11 +21,6 @@ const jobSchema = new mongoose.Schema({
   error: String,
   skipped: { type: Number, default: 0 },
   duplicateSkipped: { type: Number, default: 0 },
-  skippedExportHeaders: { type: [String], default: undefined },
-  skippedRows: {
-    type: [{ _id: false, row: Number, customer: String, reason: String }],
-    default: undefined,
-  },
 }, { timestamps: true })
 jobSchema.index({ sourceCompanyId: 1, requestId: 1 }, { unique: true })
 jobSchema.index({ sourceCompanyId: 1, active: 1 }, { unique: true, partialFilterExpression: { active: true } })
@@ -43,14 +38,6 @@ batchSchema.index({ jobId: 1, sequence: 1 }, { unique: true })
 batchSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
 
 const sequenceSchema = new mongoose.Schema({ _id: String, value: { type: Number, default: 0 } })
-const rejectedRowSchema = new mongoose.Schema({
-  jobId: { type: mongoose.Schema.Types.ObjectId, required: true },
-  row: { type: Number, required: true },
-  values: { type: [String], required: true },
-})
-rejectedRowSchema.index({ jobId: 1, row: 1 }, { unique: true })
-
 export const TallyImport = mongoose.model("TallyImport", jobSchema)
-export const TallyRejectedRow = mongoose.model("TallyRejectedRow", rejectedRowSchema)
 export const TallyBatch = mongoose.model("TallyBatch", batchSchema)
 export const TallySequence = mongoose.model("TallySequence", sequenceSchema)

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 const limits = { Customer: 300, Company: 300, Address: 2000, address2: 2000, address3: 2000, State: 150, Country: 150, Pincode: 30, Contactperson: 300, ContactNumber: 100, Mobilenumber: 100, Emailid: 320, Tallyserialno: 200, Gstno: 30, tin: 50, location: 300 }
 export const tallyFields = Object.keys(limits)
 const contactTextFields = new Set(["Emailid", "ContactNumber", "Mobilenumber"])
@@ -7,7 +9,7 @@ const aliases = {
   state: "State", country: "Country",
 }
 
-export function normalizeTallyRecord(input, line, { staged = false } = {}) {
+export function normalizeTallyRecord(input, line) {
   const fail = message => { throw Object.assign(new Error(`Line ${line}: ${message}`), { status: 422 }) }
   if (!input || typeof input !== "object" || Array.isArray(input)) fail("expected an object")
   const record = Object.fromEntries(tallyFields.map(field => [field, ""]))
@@ -27,37 +29,38 @@ export function normalizeTallyRecord(input, line, { staged = false } = {}) {
     record[field] = value.trim()
     if (record[field].length > limits[field]) fail(`${key} exceeds ${limits[field]} characters`)
   }
-  const required = staged || Object.hasOwn(input, "name") ? ["Customer"] : ["Customer", "Tallyserialno"]
-  for (const field of required) {
-    if (!record[field]) fail(`${field} is required for matching existing customers`)
-  }
+  if (!record.Customer) fail("Customer is required for matching existing customers")
   return record
 }
 
-export function tallyIdentity(record) {
-  // Tuple encoding avoids collisions from delimiters inside customer names.
-  return JSON.stringify([record.Customer, record.Tallyserialno, record.Mobilenumber])
+export function tallyIdentity(record, branch) {
+  return createHash("sha256").update(JSON.stringify([
+    record.Customer, record.Mobilenumber ?? "", record.Contactperson ?? "", String(branch ?? ""),
+  ])).digest("hex")
 }
 
 export function tallyCustomerFields(record, job) {
-  const { Customer, Tallyserialno, Mobilenumber, ...details } = record
-  const scope = { sourceCompanyId: job.sourceCompanyId, Mobilenumber }
-  const filter = Tallyserialno
-    ? { ...scope, Customer, Tallyserialno }
-    : { ...scope, $or: [{ name: Customer }, { Customer, Tallyserialno: "" }] }
-  const identity = Tallyserialno ? { Customer, Tallyserialno } : { name: Customer }
+  const { Customer, Tallyserialno, ...details } = record
+  const importMatchKey = tallyIdentity(record, job.branchId ?? job.branch)
   const values = {
-    ...details, ...scope, ...identity,
+    ...details, sourceCompanyId: job.sourceCompanyId, importMatchKey, name: Customer,
+    Customer,
     ...(job.branch ? { branch: job.branch } : {}),
     ...(job.branchId ? { branchId: job.branchId } : {}),
   }
-  return { filter, values }
+  return { importMatchKey, values }
 }
 
 // Pipeline updates fence out writes from older imports, including a stale worker.
 // $literal keeps user values beginning with '$' as data.
-export function tallyUpsert(record, job) {
-  const { filter, values } = tallyCustomerFields(record, job)
+export function tallyUpsert(record, job, existing, serialOnly = false) {
+  const { importMatchKey, values: customerValues } = tallyCustomerFields(record, job)
+  const values = serialOnly ? {
+    importMatchKey,
+    ...(job.branch ? { branch: job.branch } : {}),
+    ...(job.branchId ? { branchId: job.branchId } : {}),
+  } : customerValues
+  const filter = existing ? { _id: existing._id } : { sourceCompanyId: job.sourceCompanyId, importMatchKey }
   const generation = { $ifNull: ["$syncGeneration", -1] }
   const apply = { $or: [
     { $lt: [generation, job.generation] },
@@ -65,11 +68,15 @@ export function tallyUpsert(record, job) {
   ] }
   Object.assign(values, { syncGeneration: job.generation, syncBatch: job.nextBatch, lastImportId: job._id })
   const set = Object.fromEntries(Object.entries(values).map(([field, value]) => [field, { $cond: [apply, { $literal: value }, `$${field}`] }]))
-  if (!record.Tallyserialno) set.Tallyserialno = { $cond: [apply, "$$REMOVE", "$Tallyserialno"] }
+  if (record.Tallyserialno) set.Tallyserialno = { $cond: [
+    { $and: [apply, { $eq: [{ $ifNull: ["$Tallyserialno", ""] }, ""] }] },
+    { $literal: record.Tallyserialno },
+    "$Tallyserialno",
+  ] }
   set.createdAt = { $ifNull: ["$createdAt", "$$NOW"] }
   set.updatedAt = { $cond: [apply, "$$NOW", "$updatedAt"] }
   return { updateOne: {
     filter,
-    update: [{ $set: set }], upsert: true, timestamps: false,
+    update: [{ $set: set }], upsert: !existing, timestamps: false,
   } }
 }

@@ -214,6 +214,12 @@ export default function StaffHeader({
         control: permissions.CallRegistration ?? false
       },
       {
+        to: "/staff/transaction/call-list",
+        label: "Call List",
+        icon: FiPhoneCall,
+        control: true
+      },
+      {
         to: "/staff/transaction/leave-application",
         label: "Leave Application",
         control: permissions.LeaveApplication ?? false
@@ -328,12 +334,6 @@ export default function StaffHeader({
             label: "Call Summary",
             icon: FiPhoneCall,
             control: permissions.Summary ?? false
-          },
-          {
-            to: "/staff/reports/assigned-customers",
-            label: "My Assigned Customers",
-            icon: FiPhoneCall,
-            control: true
           },
           {
             to: "/staff/reports/expiry-register",

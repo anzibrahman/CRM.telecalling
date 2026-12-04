@@ -10,6 +10,21 @@ const columns = [
   ["Emailid", "Email ID"], ["tin", "TIN"], ["Tallyserialno", "Tally serial number"],
 ]
 
+const addressCell = "min-w-36 max-w-48 whitespace-pre-wrap text-slate-600"
+const customerCellStyles = {
+  Customer: "min-w-36 max-w-48 text-[13px] font-semibold text-slate-900",
+  branch: "whitespace-nowrap font-medium text-slate-700",
+  Address: addressCell,
+  address2: addressCell,
+  address3: addressCell,
+  Pincode: "whitespace-nowrap tabular-nums",
+  ContactNumber: "whitespace-nowrap tabular-nums",
+  Mobilenumber: "whitespace-nowrap tabular-nums",
+  tin: "whitespace-nowrap tabular-nums",
+  Tallyserialno: "tabular-nums",
+  Emailid: "min-w-32 max-w-48",
+}
+
 const importColumns = [
   ...columns.filter(([key]) => key !== "branch"), ["Customer", "Customer"], ["Address", "Address"],
   ["Company", "Company"], ["Tallyserialno", "Tally serial no."],
@@ -20,6 +35,7 @@ const excelFields = ["name", "address1", "address2", "address3", "pin", "email",
 const fieldClass = "h-8 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:bg-slate-100"
 const pageButtonClass = "grid size-8 place-items-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-40"
 const branchLabels = { Tally: "Camet (Tally)", Marg: "Accuanet (Marg)" }
+const pageSize = 100
 
 function reportList(payload) {
   if (!Array.isArray(payload?.data)) throw new Error("Unexpected Tally report response.")
@@ -93,39 +109,32 @@ function ExcelImportDialog({ onImport, onClose }) {
 }
 
 function SkippedImportRows({ job, onClose }) {
-  const [rows, setRows] = useState(null)
-  const [error, setError] = useState("")
-  const [page, setPage] = useState(0)
+  const dialog = useRef(null)
   const [downloading, setDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState("")
-  const pageSize = 25
 
   useEffect(() => {
-    const controller = new AbortController()
-    api.get(`/reports/tally-customers/imports/${job.id}/skipped-rows`, { signal: controller.signal })
-      .then(({ data }) => {
-        if (!controller.signal.aborted) setRows(reportList(data))
-      })
-      .catch(err => {
-        if (!controller.signal.aborted) setError(reportLoadError(err, "Unable to load skipped rows."))
-      })
-    return () => controller.abort()
-  }, [job.id])
+    dialog.current.showModal()
+  }, [])
 
   async function downloadSkipped() {
     setDownloading(true)
     setDownloadError("")
     try {
-      const { data } = await api.get(`/reports/tally-customers/imports/${job.id}/skipped-export`)
+      const { headers, rows } = job.skippedExport
       const XLSX = await import("xlsx")
       const workbook = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
-        data.headers,
-        ...data.rows.map(row => row.values),
-      ]), "Correct and Re-upload")
+      const correctionRows = new Map()
+      if (headers.length) {
+        rows.forEach((row, index) => correctionRows.set(row.row, index + 2))
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+          headers,
+          ...rows.map(row => row.values),
+        ]), "Correct and Re-upload")
+      }
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
         ["Correction sheet row", "Original Excel row", "Customer", "Field", "Reason"],
-        ...data.issues.map((row, index) => [index + 2, row.row, row.customer, ...skippedIssue(row.reason)]),
+        ...rows.map(row => [correctionRows.get(row.row) ?? "", row.row, row.customer, ...skippedIssue(row.reason)]),
       ]), "Import Issues")
       XLSX.writeFile(workbook, `skipped-customers-${job.id}.xlsx`)
     } catch (err) {
@@ -136,48 +145,18 @@ function SkippedImportRows({ job, onClose }) {
   }
 
   return (
-    <section className="mb-3 shrink-0 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm" aria-label="Skipped Excel rows">
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="font-semibold text-amber-950">{job.skipped.toLocaleString()} skipped Excel rows</h2>
-        {job.duplicateSkipped > 0 && <p>{job.duplicateSkipped.toLocaleString()} skipped because of duplicate data</p>}
-        <div className="flex flex-wrap items-center gap-3">
-          {job.canDownloadSkipped && <button type="button" disabled={downloading} onClick={downloadSkipped}
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50">
-            <FiDownload aria-hidden="true" /> {downloading ? "Preparing Excel…" : "Download skipped rows (.xlsx)"}
-          </button>}
-          <button type="button" className="text-blue-800 underline" onClick={onClose}>Close</button>
-        </div>
-      </div>
-      <p className="mt-1 text-xs text-amber-950">{job.canDownloadSkipped
-        ? "Edit the first sheet in the download, then re-upload the workbook."
-        : "Fix these rows in the original workbook, then upload the corrected rows."}</p>
+    <dialog ref={dialog} aria-labelledby="skipped-import-title" onCancel={event => { event.preventDefault(); onClose() }}
+      className="m-auto w-11/12 max-w-sm rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-900 shadow-xl backdrop:bg-slate-950/50">
+      <h2 id="skipped-import-title" className="text-base font-semibold">{job.skipped.toLocaleString()} skipped Excel rows</h2>
       {downloadError && <p role="alert" className="mt-2 text-red-700">{downloadError}</p>}
-      {error ? <p role="alert" className="mt-2 text-red-700">{error}</p>
-        : !rows ? <p role="status" className="mt-2">Loading skipped rows…</p>
-        : <div className="mt-2 max-h-44 overflow-auto rounded border border-amber-200 bg-white">
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 bg-amber-100"><tr>
-              <th scope="col" className="px-3 py-2">Excel row</th>
-              <th scope="col" className="px-3 py-2">Customer</th>
-              <th scope="col" className="px-3 py-2">Field</th>
-              <th scope="col" className="px-3 py-2">Reason</th>
-            </tr></thead>
-            <tbody className="divide-y divide-amber-100">{rows.slice(page * pageSize, (page + 1) * pageSize).map(row => (
-              <tr key={row.row}>
-                <td className="px-3 py-2 tabular-nums">{row.row}</td>
-                <td className="px-3 py-2">{row.customer || "—"}</td>
-                <td className="px-3 py-2">{skippedIssue(row.reason)[0] || "—"}</td>
-                <td className="px-3 py-2">{skippedIssue(row.reason)[1]}</td>
-              </tr>
-            ))}</tbody>
-          </table>
-        </div>}
-      {rows?.length > pageSize && <div className="mt-2 flex justify-end gap-3 text-xs">
-        <button type="button" disabled={!page} onClick={() => setPage(value => value - 1)} className="text-blue-800 disabled:opacity-40">Previous</button>
-        <span>Page {page + 1} of {Math.ceil(rows.length / pageSize)}</span>
-        <button type="button" disabled={(page + 1) * pageSize >= rows.length} onClick={() => setPage(value => value + 1)} className="text-blue-800 disabled:opacity-40">Next</button>
-      </div>}
-    </section>
+      <div className="mt-4 flex flex-wrap justify-end gap-2">
+        <button type="button" className="rounded-lg border border-slate-300 px-3 py-2" onClick={onClose}>Close</button>
+        <button type="button" disabled={downloading} onClick={downloadSkipped}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 font-semibold text-white disabled:opacity-50">
+          <FiDownload aria-hidden="true" /> {downloading ? "Preparing Excel…" : "Download Excel"}
+        </button>
+      </div>
+    </dialog>
   )
 }
 
@@ -186,6 +165,10 @@ export default function TallyCustomers() {
   const [jobs, setJobs] = useState([])
   const [cursors, setCursors] = useState([null])
   const [search, setSearch] = useState("")
+  const [branchFilter, setBranchFilter] = useState("")
+  const [gstFilter, setGstFilter] = useState("")
+  const [allocationFilter, setAllocationFilter] = useState("pending")
+  const [counts, setCounts] = useState(null)
   const [nextCursor, setNextCursor] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
@@ -201,34 +184,34 @@ export default function TallyCustomers() {
   const importing = busyAction === "import"
   const [actionError, setActionError] = useState("")
   const [notice, setNotice] = useState("")
-  const [importResult, setImportResult] = useState(null)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
   const [skippedJob, setSkippedJob] = useState(null)
-  const pendingImport = useRef(null)
   const pageCheckbox = useRef(null)
   const tableRegion = useRef(null)
-  const firstSerial = start.trim()
-  const lastSerial = end.trim()
-  const validRange = /^\d+$/.test(firstSerial) && /^\d+$/.test(lastSerial) && BigInt(firstSerial) <= BigInt(lastSerial)
-  const rangeStart = validRange ? firstSerial : undefined
-  const rangeEnd = validRange ? lastSerial : undefined
-  const pageSelected = validRange ? rows.length : rows.filter(row => selected.has(row._id)).length
+  const firstRow = Number(start.trim())
+  const lastRow = Number(end.trim())
+  const validRange = /^\d+$/.test(start.trim()) && /^\d+$/.test(end.trim()) &&
+    Number.isSafeInteger(firstRow) && Number.isSafeInteger(lastRow) && firstRow > 0 && firstRow <= lastRow
+  const rangeStart = validRange ? start.trim() : undefined
+  const rangeEnd = validRange ? end.trim() : undefined
+  const pendingIds = rows.filter(row => !row.isAllocated).map(row => row._id)
+  const pageSelected = validRange ? pendingIds.length : pendingIds.filter(id => selected.has(id)).length
   const cursor = cursors[cursors.length - 1]
+  const pageOffset = (cursors.length - 1) * pageSize
+  const rowOffset = pageOffset + (validRange ? firstRow - 1 : 0)
+  const visibleRange = rows.length ? `${(pageOffset + 1).toLocaleString()}–${(pageOffset + rows.length).toLocaleString()}` : "0"
 
   useEffect(() => {
     if (pageCheckbox.current) {
-      pageCheckbox.current.indeterminate = pageSelected > 0 && pageSelected < rows.length
+      pageCheckbox.current.indeterminate = pageSelected > 0 && pageSelected < pendingIds.length
     }
-  }, [pageSelected, rows.length])
+  }, [pageSelected, pendingIds.length])
 
   useEffect(() => {
     const controller = new AbortController()
-    api.get("/auth/getallStaffs", { signal: controller.signal })
+    api.get("/reports/tally-customers/staff", { signal: controller.signal })
       .then(({ data }) => {
-        const members = reportList(data)
-        setStaff([...members].sort((first, second) =>
-          (first.name || "").localeCompare(second.name || "")
-        ))
+        if (!controller.signal.aborted) setStaff(reportList(data))
       })
       .catch(error => {
         if (!controller.signal.aborted) setActionError(reportLoadError(error, "Unable to load staff."))
@@ -245,20 +228,37 @@ export default function TallyCustomers() {
   }
 
   async function allocate() {
-    const firstSerial = start.trim()
-    const lastSerial = end.trim()
-    const hasRange = Boolean(firstSerial || lastSerial)
+    const hasRange = Boolean(start.trim() || end.trim())
     setActionError("")
     setNotice("")
-    if (hasRange && (!/^\d+$/.test(firstSerial) || !/^\d+$/.test(lastSerial) || BigInt(firstSerial) > BigInt(lastSerial))) {
-      setActionError("Enter numeric Tally serial numbers in both fields, with Start from at or below End to.")
+    if (hasRange && !validRange) {
+      setActionError("Enter positive row numbers, with Start from at or below End to.")
       return
     }
     setBusyAction("allocate")
     try {
+      const customerIds = new Set(selected)
+      if (hasRange) {
+        let after
+        do {
+          const { data } = await api.get("/reports/tally-customers", { params: {
+            limit: pageSize, after, rowStart: rangeStart, rowEnd: rangeEnd, allocation: allocationFilter,
+            search: search.trim() || undefined, branch: branchFilter || undefined, gst: gstFilter || undefined,
+          } })
+          for (const row of reportList(data)) {
+            if (!row.isAllocated) customerIds.add(row._id)
+          }
+          after = data.nextCursor
+        } while (after)
+      }
+      if (!customerIds.size) {
+        setActionError("No pending customers match this selection.")
+        return
+      }
       const { data } = await api.post("/reports/tally-customers/assign", {
-        staffId, customerIds: [...selected],
-        ...(hasRange ? { start: firstSerial, end: lastSerial } : {}),
+        staffId, customerIds: [...customerIds], pendingOnly: true,
+        ...(branchFilter ? { branch: branchFilter } : {}),
+        ...(gstFilter ? { gst: gstFilter } : {}),
       })
       if (!Number.isInteger(data?.assigned) || data.assigned < 1) {
         setActionError("The CRM API did not confirm the allocation. Check that the connected backend has the Tally allocation update.")
@@ -290,7 +290,6 @@ export default function TallyCustomers() {
     setBusyAction("import")
     setNotice("")
     setActionError("")
-    setImportResult(null)
     setSkippedJob(null)
     try {
       if (file.size > 10 * 1024 * 1024) throw new Error("Choose an Excel file up to 10 MiB.")
@@ -313,8 +312,8 @@ export default function TallyCustomers() {
         [key.toLowerCase(), label.toLowerCase()].includes(header)
       )?.[0])
       const newFormat = keys.includes("name")
-      if (!newFormat && !["Customer", "Tallyserialno"].every(key => keys.includes(key))) {
-        throw new Error("Excel needs a name column, or Customer and Tallyserialno columns.")
+      if (!newFormat && !keys.includes("Customer")) {
+        throw new Error("Excel needs a Name or Customer column.")
       }
       if (new Set(keys.filter(Boolean)).size !== keys.filter(Boolean).length) {
         throw new Error("Remove duplicate customer column headers from the workbook.")
@@ -333,10 +332,19 @@ export default function TallyCustomers() {
         rowNumbers: records.map(row => row.number),
         exportColumns: keys.flatMap((key, index) => key ? [{ key, label: String(headers[index]) }] : []),
       })
-      pendingImport.current = data.id
-      setNotice(data.status === "queued" ? "Excel import queued." : "")
+      if (!["completed", "failed"].includes(data?.status)) throw new Error("The server did not return an import result.")
+      if (data.skippedExport?.rows?.length) setSkippedJob(data)
+      setCursors([null])
+      setRefresh(value => value + 1)
+      if (data.status === "completed") {
+        const duplicates = data.duplicateSkipped > 0 ? ` (${data.duplicateSkipped.toLocaleString()} due to duplicate data)` : ""
+        setNotice(`Excel import completed. ${data.processed.toLocaleString()} rows processed · ${data.skipped.toLocaleString()} skipped${duplicates}.`)
+      } else {
+        setActionError(data.error || "Excel import failed.")
+      }
     } catch (err) {
       setActionError(err.response?.data?.message || err.message || "Unable to import Excel file.")
+    } finally {
       setBusyAction(null)
     }
   }
@@ -347,24 +355,31 @@ export default function TallyCustomers() {
     setError("")
     setNextCursor(null)
     api.get("/reports/tally-customers", {
-      params: { limit: 50, after: cursor || undefined, search: search.trim() || undefined, start: rangeStart, end: rangeEnd },
+      params: {
+        limit: pageSize, after: cursor || undefined, search: search.trim() || undefined,
+        rowStart: rangeStart, rowEnd: rangeEnd, branch: branchFilter || undefined, gst: gstFilter || undefined,
+        allocation: allocationFilter,
+      },
       signal: controller.signal,
     })
       .then(({ data }) => {
         if (controller.signal.aborted) return
         setRows(reportList(data))
         setNextCursor(data.nextCursor)
-        if (rangeStart && tableRegion.current) tableRegion.current.scrollTop = 0
+        setCounts(Number.isInteger(data.total) && Number.isInteger(data.matchingTotal)
+          ? { total: data.total, matchingTotal: data.matchingTotal } : null)
+        if (tableRegion.current) tableRegion.current.scrollTop = 0
       })
       .catch(err => {
         if (!controller.signal.aborted) {
           setRows([])
+          setCounts(null)
           setError(reportLoadError(err, "Unable to load customer details."))
         }
       })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [cursor, refresh, search, rangeStart, rangeEnd])
+  }, [cursor, refresh, search, rangeStart, rangeEnd, branchFilter, gstFilter, allocationFilter])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -375,24 +390,6 @@ export default function TallyCustomers() {
         const recentJobs = reportList(data)
         setJobs(recentJobs)
         setProgressError("")
-        const job = recentJobs.find(item => item.id === pendingImport.current)
-        if (job && ["completed", "failed"].includes(job.status)) {
-          pendingImport.current = null
-          setBusyAction(null)
-          setCursors([null])
-          setRefresh(value => value + 1)
-          setImportResult(job)
-          if (job.status === "completed") {
-            const duplicateNotice = job.duplicateSkipped > 0
-              ? ` (${job.duplicateSkipped.toLocaleString()} due to duplicate data)`
-              : ""
-            setNotice(`Excel import completed. ${job.processed.toLocaleString()} rows processed · ${(job.skipped ?? 0).toLocaleString()} skipped${duplicateNotice}.`)
-          }
-          else {
-            setNotice("")
-            setActionError(job.error || "Excel import failed.")
-          }
-        }
       } catch (err) {
         if (!controller.signal.aborted) setProgressError(err.response?.data?.message || "Unable to load import progress.")
       }
@@ -406,8 +403,7 @@ export default function TallyCustomers() {
     <section className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#ADD8E6] p-3 text-xs text-slate-900 md:p-4">
       <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-extrabold uppercase tracking-wide text-slate-950">Customer Detail</h1>
-          <p className="mt-0.5 text-xs font-medium text-sky-900">Allocated customers are highlighted in blue.</p>
+          <h1 className="text-xl font-bold tracking-tight text-slate-950">Customer List</h1>
         </div>
         <label className="relative w-full sm:w-80">
           <FiSearch aria-hidden="true" className="pointer-events-none absolute left-2.5 top-2.5 text-slate-500" />
@@ -416,11 +412,41 @@ export default function TallyCustomers() {
         </label>
       </div>
       <div className="mb-3 flex shrink-0 flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-white p-2.5 shadow-sm">
+        <label className="grid gap-1 font-semibold">Allocation
+          <select value={allocationFilter} className={fieldClass} disabled={busy} onChange={event => {
+            setAllocationFilter(event.target.value)
+            setCursors([null])
+          }}>
+            <option value="pending">Pending</option>
+            <option value="all">All customers</option>
+          </select>
+        </label>
+        <label className="grid gap-1 font-semibold">Branch
+          <select value={branchFilter} disabled={busy} className={fieldClass} onChange={event => {
+            setBranchFilter(event.target.value)
+            setCursors([null])
+            setSelected(new Set())
+          }}>
+            <option value="">All branches</option>
+            {Object.entries(branchLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        <label className="grid gap-1 font-semibold">GST
+          <select value={gstFilter} disabled={busy} className={fieldClass} onChange={event => {
+            setGstFilter(event.target.value)
+            setCursors([null])
+            setSelected(new Set())
+          }}>
+            <option value="">All customers</option>
+            <option value="with">GST</option>
+            <option value="without">No GST</option>
+          </select>
+        </label>
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">Start from
-          <input type="text" inputMode="numeric" maxLength={200} value={start} disabled={busy} onChange={event => { setStart(event.target.value); setCursors([null]) }} placeholder="First Tally serial no." className={`${fieldClass} w-36 font-normal`} />
+          <input type="text" inputMode="numeric" maxLength={200} value={start} disabled={busy} onChange={event => { setStart(event.target.value); setCursors([null]) }} placeholder="First row no." className={`${fieldClass} w-36 font-normal`} />
         </label>
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">End to
-          <input type="text" inputMode="numeric" maxLength={200} value={end} disabled={busy} onChange={event => { setEnd(event.target.value); setCursors([null]) }} placeholder="Last Tally serial no." className={`${fieldClass} w-36 font-normal`} />
+          <input type="text" inputMode="numeric" maxLength={200} value={end} disabled={busy} onChange={event => { setEnd(event.target.value); setCursors([null]) }} placeholder="Last row no." className={`${fieldClass} w-36 font-normal`} />
         </label>
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">Allocated to
           <select value={staffId} disabled={busy} onChange={event => setStaffId(event.target.value)} className={`${fieldClass} w-40 font-normal`}>
@@ -439,30 +465,64 @@ export default function TallyCustomers() {
       {importDialogOpen && <ExcelImportDialog onImport={importExcel} onClose={() => setImportDialogOpen(false)} />}
       {notice && <p role="status" className="mb-3 text-slate-700">{notice}</p>}
       {actionError && <p role="alert" className="mb-3 text-red-700">{actionError}</p>}
-      {importResult?.skipped > 0 && !skippedJob && <button type="button" onClick={() => setSkippedJob(importResult)}
-        className="mb-3 self-start rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-950">
-        Review {importResult.skipped.toLocaleString()} skipped rows
-      </button>}
       {skippedJob && <SkippedImportRows key={skippedJob.id} job={skippedJob} onClose={() => setSkippedJob(null)} />}
       {error && <p role="alert" className="mb-3 text-red-700">{error}</p>}
-      <div ref={tableRegion} className="min-h-32 flex-1 overflow-auto rounded-lg border border-slate-200 bg-white shadow-sm" aria-busy={loading} tabIndex={0} role="region" aria-label="Tally customer details table">
-        <table className="w-full min-w-[1200px] text-left text-xs">
+      <p className="mb-2 shrink-0 font-medium text-slate-800" aria-live="polite">
+        {allocationFilter === "pending" ? "Total pending customers" : "Total customers"} ·{" "}
+        <strong className="text-sm tabular-nums text-blue-950">{counts?.total?.toLocaleString() ?? "—"}</strong>
+        {!loading && counts && counts.matchingTotal !== counts.total &&
+          <span className="ml-3 font-normal">{counts.matchingTotal.toLocaleString()} matching</span>}
+      </p>
+      <div ref={tableRegion} className="min-h-[55vh] flex-1 overflow-auto rounded-xl border border-slate-300 bg-white shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600" aria-busy={loading} tabIndex={0} role="region" aria-label="Tally customer details table">
+        <table className="w-full min-w-[1200px] text-left text-xs leading-snug text-slate-700">
           <caption className="sr-only">Tally customer contact and address details</caption>
-          <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-100 text-xs font-semibold text-slate-700"><tr><th scope="col" className="pl-3"><input ref={pageCheckbox} type="checkbox" className="size-4 accent-blue-700" aria-label="Select all customers on this page" disabled={loading || busy || validRange || !rows.length} checked={rows.length > 0 && pageSelected === rows.length} onChange={event => toggleSelection(rows.map(row => row._id), event.target.checked)} /></th><th scope="col" className="px-2.5 py-2">Sl. No.</th>{columns.map(([key, label]) => <th scope="col" key={key} className="whitespace-nowrap px-2.5 py-2">{label}</th>)}</tr></thead>
-          <tbody>
+          <thead className="sticky top-0 z-10 bg-slate-100 text-blue-950 shadow-sm">
+            <tr className="border-b border-slate-300">
+              <th scope="col" className="pl-3">
+                <input ref={pageCheckbox} type="checkbox" className="size-4 align-middle accent-blue-700"
+                  aria-label="Select all pending customers on this page" disabled={loading || busy || validRange || !pendingIds.length}
+                  checked={pendingIds.length > 0 && pageSelected === pendingIds.length}
+                  onChange={event => toggleSelection(pendingIds, event.target.checked)} />
+              </th>
+              <th scope="col" className="whitespace-nowrap px-2.5 py-2 text-right font-semibold">Sl. No.</th>
+              {columns.map(([key, label]) => (
+                <th scope="col" key={key} className="whitespace-nowrap px-2.5 py-2 font-semibold">
+                  {key === "Customer" ? "Customer name" : label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-200/80">
             {loading ? <tr><td colSpan={columns.length + 2} className="p-10 text-center text-slate-500">Loading customer details…</td></tr> : rows.length ? rows.map((row, index) => (
-              <tr key={row._id} className="border-t border-slate-100 align-middle even:bg-slate-50/70 hover:bg-blue-50"><td className="py-2 pl-3"><input type="checkbox" className="size-4 accent-blue-700" aria-label={`Select ${row.Customer}`} disabled={busy || validRange} checked={validRange || selected.has(row._id)} onChange={event => toggleSelection([row._id], event.target.checked)} /></td><td className="px-2.5 py-2 tabular-nums text-slate-400">{(cursors.length - 1) * 50 + index + 1}</td>{columns.map(([key]) => <td key={key} className={`px-2.5 py-2 break-words ${key === "Address" ? "min-w-36 max-w-48 whitespace-pre-wrap text-slate-600" : key === "Customer" ? "min-w-32 max-w-44 font-semibold" : ["tin", "ContactNumber", "Mobilenumber"].includes(key) ? "font-mono text-xs whitespace-nowrap" : "min-w-20 max-w-40"}`}>{(key === "tin" ? row.tin || row.Gstno : key === "branch" ? branchLabels[row.branch] : row[key]) || <span className="text-slate-400">—</span>}</td>)}</tr>
-            )) : <tr><td colSpan={columns.length + 2} className="p-10 text-center"><p className="font-medium">{error ? "Customer details unavailable" : search.trim() ? "No matching customers" : "No unallocated customers"}</p><p className="mt-2 text-xs text-slate-500">{error ? "Try refreshing the report." : search.trim() ? "Try a different search term." : "Newly imported customers will appear here when they are available to allocate."}</p></td></tr>}
+              <tr key={row._id} className={`align-middle ${row.isAllocated ? "[&>td]:bg-gradient-to-b [&>td]:from-blue-300 [&>td]:to-blue-100" : "even:bg-slate-50/70 hover:bg-blue-50"}`}>
+                <td className="py-2 pl-3">
+                  <input type="checkbox" className="size-4 align-middle accent-blue-700"
+                    aria-label={row.isAllocated ? `${row.Customer} is already allocated` : `Select ${row.Customer}`}
+                    disabled={busy || validRange || row.isAllocated}
+                    checked={!row.isAllocated && (validRange || selected.has(row._id))}
+                    onChange={event => toggleSelection([row._id], event.target.checked)} />
+                </td>
+                <td className="px-2.5 py-2 text-right tabular-nums text-slate-600">{rowOffset + index + 1}</td>
+                {columns.map(([key]) => (
+                  <td key={key} className={`break-words px-2.5 py-2 ${customerCellStyles[key] ?? "min-w-20 max-w-40"}`}>
+                    {(key === "tin" ? row.tin || row.Gstno : key === "branch" ? branchLabels[row.branch] : row[key]) ||
+                      <span className="text-slate-400">—</span>}
+                  </td>
+                ))}
+              </tr>
+            )) : <tr><td colSpan={columns.length + 2} className="p-10 text-center"><p className="font-medium">{error ? "Customer details unavailable" : search.trim() || branchFilter || gstFilter || validRange ? "No matching customers" : allocationFilter === "pending" ? "No pending customers" : "No customers"}</p><p className="mt-2 text-xs text-slate-500">{error ? "Try refreshing the report." : search.trim() || branchFilter || gstFilter || validRange ? "Change or clear the filters." : "Newly imported customers will appear here when they are available to allocate."}</p></td></tr>}
           </tbody>
         </table>
       </div>
       <div className="mt-2 flex shrink-0 items-center justify-end gap-2">
         <button type="button" aria-label="Previous page" disabled={loading || cursors.length === 1} onClick={() => setCursors(value => value.slice(0, -1))} className={pageButtonClass}><FiChevronLeft aria-hidden="true" /></button>
-        <span className="px-2 text-xs font-medium text-slate-700">Page {cursors.length}</span>
+        <span className="px-2 text-xs font-medium tabular-nums text-slate-700" aria-live="polite">
+          {loading || !counts ? "—" : `${visibleRange} of ${counts.matchingTotal.toLocaleString()}`}
+        </span>
         <button type="button" aria-label="Next page" disabled={loading || !nextCursor} onClick={() => setCursors(value => [...value, nextCursor])} className={pageButtonClass}><FiChevronRight aria-hidden="true" /></button>
       </div>
       <details className="mt-2 shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2">
-        <summary className="cursor-pointer text-xs font-semibold">Sync activity <span className="ml-2 font-normal text-slate-500">View recent imports and progress</span></summary>
+        <summary className="cursor-pointer text-xs font-semibold">Sync activity <span className="ml-2 font-normal text-slate-500">Latest 5 imports</span></summary>
         {progressError && <p role="alert" className="mt-2 text-red-700">{progressError}</p>}
         {!jobs.length && !progressError && <p className="mt-2 text-xs text-slate-500">No imports received yet.</p>}
         <ul className="mt-2 max-h-40 space-y-2 overflow-y-auto">
@@ -474,9 +534,7 @@ export default function TallyCustomers() {
               </div>
               <progress className="mt-2 w-full" aria-label={`Import ${job.status}`} max={Math.max(job.total, 1)} value={job.processed} />
               {job.error && <p className="text-red-700">{job.error}</p>}
-              {job.skipped > 0 && <button type="button" className="font-semibold text-blue-800 underline" onClick={() => setSkippedJob(job)}>
-                Review {job.skipped.toLocaleString()} skipped rows
-              </button>}
+              {job.skipped > 0 && <p>{job.skipped.toLocaleString()} rows skipped</p>}
             </li>
           ))}
         </ul>
