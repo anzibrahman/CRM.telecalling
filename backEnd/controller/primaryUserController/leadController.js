@@ -5824,14 +5824,15 @@ export const Leadclosing = async (req, res) => {
       const inputTaxAmount = round2(data?.taxAmount || 0);
       const inputNetAmount = round2(data?.netAmount || 0);
 
+      // Enhanced services share the same lead-level discount calculation as
+      // primary products and additional services. They remain lead-only when
+      // the closing flow writes Customer Master data below.
       const grossAmount = round2(
-        leadData
-          .filter((item) => !isEnhancedService(item))
-          .reduce((sum, item) => sum + toNum(item?.netAmount, 0), 0)
+        leadData.reduce((sum, item) => sum + toNum(item?.netAmount, 0), 0)
       );
       const lastDiscountableItemIndex = leadData.reduce(
         (lastIndex, item, index) =>
-          isEnhancedService(item) ? lastIndex : index,
+          toNum(item?.netAmount, 0) > 0 ? index : lastIndex,
         -1
       );
 
@@ -5889,21 +5890,6 @@ export const Leadclosing = async (req, res) => {
         adjustedItems = leadData.map((item, index) => {
           const originalNetAmount = round2(item?.netAmount || 0);
           const originalProductPrice = round2(item?.productPrice || 0);
-
-          // Enhanced services are lead-only charges. Their saved amount and
-          // single selected license must not be redistributed by the primary
-          // product's closing discount.
-          if (isEnhancedService(item)) {
-            return {
-              item,
-              originalNetAmount,
-              finalNetAmount: originalNetAmount,
-              scaledProductPrice: originalProductPrice,
-              scaledTaxAmount: round2(
-                item?.taxAmount ?? originalNetAmount - originalProductPrice
-              ),
-            };
-          }
 
           const ratio = grossAmount > 0 ? originalNetAmount / grossAmount : 0;
 
@@ -7327,6 +7313,7 @@ export const UpdateLeadRegister = async (req, res) => {
         const taxAmount = scaledTaxAmount;
         const itemType = safeString(item?.productorservicetype).toLowerCase();
         const isAdditionalService = itemType === "additionalservice";
+        const isEnhancedService = itemType === "enhancedservice";
         const existingLeadItem = existingLeadFor.find(
           (existingItem) =>
             safeString(existingItem?.productorservicetype).toLowerCase() ===
@@ -7349,21 +7336,30 @@ export const UpdateLeadRegister = async (req, res) => {
 
           return round2(fallbackValue);
         };
-        const actualproductPrice = originalValue(
-          item?.actualproductPrice,
-          existingLeadItem?.actualproductPrice,
-          item?.productPrice
-        );
-        const actualNetAmount = originalValue(
-          item?.actualNetAmount,
-          existingLeadItem?.actualNetAmount,
-          item?.netAmount
-        );
-        const actualHsn = originalValue(
-          item?.actualHsn,
-          existingLeadItem?.actualHsn,
-          item?.hsn
-        );
+        // Enhanced services are lead-only rows. Unlike normal product rows,
+        // their `actual*` values must track the edited row rather than retain
+        // the values captured when the lead was first created.
+        const actualproductPrice = isEnhancedService
+          ? productPrice
+          : originalValue(
+            item?.actualproductPrice,
+            existingLeadItem?.actualproductPrice,
+            item?.productPrice
+          );
+        const actualNetAmount = isEnhancedService
+          ? netAmount
+          : originalValue(
+            item?.actualNetAmount,
+            existingLeadItem?.actualNetAmount,
+            item?.netAmount
+          );
+        const actualHsn = isEnhancedService
+          ? hsn
+          : originalValue(
+            item?.actualHsn,
+            existingLeadItem?.actualHsn,
+            item?.hsn
+          );
         const existingAdditionalService = isAdditionalService
           ? existingLeadFor.find(
             (existingItem) =>
@@ -10410,53 +10406,79 @@ export const UpdaeOrSubmitdemofollowByfollower = async (req, res) => {
 
 export const GetalltaskanalysisLeads = async (req, res) => {
   try {
-    const { selectedBranch } = req.query;
-    const result = await LeadMaster.find({
+    const { selectedBranch, mode } = req.query;
+    if (mode === "summary") {
+      const leads = await LeadMaster.find({ leadBranch: selectedBranch, leadClosed: false, leadLost: false, reallocatedTo: false })
+        .select("activityLog")
+        .lean();
+      const taskIds = new Set();
+      const activeLogs = [];
+      for (const lead of leads) {
+        const lastOpenTask = (lead.activityLog || []).filter((log) =>
+          log.taskId && log.taskTo !== undefined && log.taskTo !== null &&
+          log.taskClosed === false && log.followupClosed === false &&
+          log.allocatedClosed === false && log.allocationlist !== true
+        ).at(-1);
+        if (!lastOpenTask) continue;
+        activeLogs.push(lastOpenTask);
+        taskIds.add(String(lastOpenTask.taskId));
+      }
+      const tasks = await Task.find({ _id: { $in: [...taskIds] } }).select("taskName").lean();
+      const names = new Map(tasks.map(task => [String(task._id), task.taskName]));
+      const counts = new Map();
+      for (const log of activeLogs) {
+        const name = names.get(String(log.taskId));
+        if (name) counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      const data = [...counts].map(([label, value]) => ({ label, value })).sort((a, b) => a.label.localeCompare(b.label));
+      return res.status(200).json({ message: "task analysis summary found", data });
+    }
+    const leadFilter = {
       leadBranch: selectedBranch,
       leadClosed: false,
       leadLost: false,
       reallocatedTo: false,
-    })
+    };
+    if (typeof req.query.taskName === "string" && req.query.taskName.trim()) {
+      const task = await Task.findOne({ taskName: req.query.taskName.trim() })
+        .select("_id")
+        .lean();
+      if (!task) return res.status(200).json({ message: "no matching task", data: [] });
+      leadFilter.activityLog = {
+        $elemMatch: {
+          taskId: task._id,
+          taskClosed: false,
+          followupClosed: false,
+          allocatedClosed: false,
+          $or: [
+            { allocationlist: { $exists: false } },
+            { allocationlist: false },
+          ],
+        },
+      };
+    }
+    const result = await LeadMaster.find(leadFilter)
+      .select("leadId customerName mobile phone email leadDate dueDate balanceAmount netAmount activityLog")
       .populate({ path: "customerName", select: "customerName" })
       .lean();
 
-    const alltaskanalysisleads = [];
-
-    // filter leads that have more than 1 activity
-    const filtered = result.filter((item) => item.activityLog.length > 1);
-
-    for (const lead of filtered) {
-      // ✅ populate all submittedUser in activityLog
-      const populatedActivityLogs = [];
-      for (const activity of lead.activityLog) {
-        let populatedtaskBy = null;
-        let populatedtask = null;
-        if (activity.submittedUser && activity.submissiondoneByModel) {
-          const SubmittedModel = mongoose.model(activity.submissiondoneByModel);
-          const populatedSubmittedUser = await SubmittedModel.findById(
-            activity.submittedUser
-          )
-            .select("name")
-            .lean();
-          if (activity.taskId && isValidObjectId(activity.taskId)) {
-            populatedtask = await Task.findById(activity.taskId)
-              .select("taskName")
-              .lean();
-          }
-          if (activity.taskBy && isValidObjectId(activity.taskBy)) {
-            populatedtaskBy = await Task.findById(activity.taskBy);
-          }
-
-          populatedActivityLogs.push({
-            ...activity,
-            taskId: populatedtask,
-            taskBy: populatedtaskBy,
-            submittedUser: populatedSubmittedUser,
-          });
-        } else {
-          populatedActivityLogs.push(activity);
-        }
+    const filtered = result;
+    const taskIds = new Set(), staffIds = new Set(), adminIds = new Set();
+    for (const lead of filtered) for (const log of lead.activityLog) {
+      if (log.taskId) taskIds.add(String(log.taskId)); if (log.taskBy) taskIds.add(String(log.taskBy));
+      for (const [id, model] of [[log.submittedUser, log.submissiondoneByModel], [log.taskallocatedTo, log.taskallocatedToModel]]) {
+        if (id) (model === "Admin" ? adminIds : staffIds).add(String(id));
       }
+    }
+    const [tasks, staff, admins] = await Promise.all([
+      Task.find({ _id: { $in: [...taskIds] } }).select("taskName").lean(),
+      models.Staff.find({ _id: { $in: [...staffIds] } }).select("name").lean(),
+      models.Admin.find({ _id: { $in: [...adminIds] } }).select("name").lean(),
+    ]);
+    const taskMap = new Map(tasks.map(x => [String(x._id), x]));
+    const userMap = new Map([...staff, ...admins].map(x => [String(x._id), x]));
+    const alltaskanalysisleads = filtered.map((lead) => {
+      const populatedActivityLogs = lead.activityLog.map(activity => ({ ...activity, taskId: taskMap.get(String(activity.taskId)) || null, taskBy: taskMap.get(String(activity.taskBy)) || null, submittedUser: userMap.get(String(activity.submittedUser)) || null }));
 
       // ✅ find last activity and resolve allocatedTo
       const lastActivity =
@@ -10470,23 +10492,8 @@ export const GetalltaskanalysisLeads = async (req, res) => {
         ? lastActivity.taskallocatedToModel
         : lastActivity.submissiondoneByModel;
 
-      let populatedtaskAllocatedTo = null;
-      if (taskallocatedtoid && tasksubmittedmodel) {
-        const TaskAllocatedModel = mongoose.model(tasksubmittedmodel);
-        populatedtaskAllocatedTo = await TaskAllocatedModel.findById(
-          taskallocatedtoid
-        )
-          .select("name")
-          .lean();
-      }
-
-      // ✅ push to final array
-      alltaskanalysisleads.push({
-        ...lead,
-        activityLog: populatedActivityLogs,
-        allocatedTo: populatedtaskAllocatedTo,
-      });
-    }
+      return { ...lead, activityLog: populatedActivityLogs, allocatedTo: userMap.get(String(taskallocatedtoid)) || null };
+    });
 
     if (result && result.length) {
       return res
@@ -10533,6 +10540,7 @@ export const GetallReallocatedLead = async (req, res) => {
         reallocatedTo: 1,
         followupClosed: 1,
         isZeroAmountLead: 1,
+        zeroAmountTask: 1,
         allocationType: 1,
         leadFor: 1,
         leadConfirmed: 1,
@@ -10572,7 +10580,7 @@ export const GetallReallocatedLead = async (req, res) => {
       }
 
       const reallocationTaskId = lead.isZeroAmountLead === true
-        ? lead.allocationType
+        ? lead.allocationType || lead.zeroAmountTask
         : lastActivity?.taskBy
 
       if (reallocationTaskId) {
@@ -10628,7 +10636,7 @@ export const GetallReallocatedLead = async (req, res) => {
       // when allocated to another user. Their configured allocation type is
       // therefore the authoritative Reallocation tile category.
       const reallocationTaskId = lead.isZeroAmountLead === true
-        ? lead.allocationType
+        ? lead.allocationType || lead.zeroAmountTask
         : lastActivity?.taskBy
       const firstStage = (lead.leadFor || [])
         .filter((item) => item.productorServicemodel === "Product")
@@ -10678,10 +10686,15 @@ export const GetallleadOwned = async (req, res) => {
 const getOptimizedAllocationLeads = async ({ status, branchObjectId }) => {
   const query =
     status === "Pending"
-      ? { leadBranch: branchObjectId, activityLog: { $size: 1 } }
+      ? {
+        leadBranch: branchObjectId,
+        activityLog: { $size: 1 },
+        isZeroAmountLead: { $ne: true },
+      }
       : {
         leadBranch: branchObjectId,
         reallocatedTo: false,
+        isZeroAmountLead: { $ne: true },
         leadLost: { $ne: true },
         leadClosed: { $ne: true },
         "activityLog.1": { $exists: true },
@@ -10705,6 +10718,13 @@ const getOptimizedAllocationLeads = async ({ status, branchObjectId }) => {
   if (status === "Pending") return leads;
 
   return leads.map((lead) => {
+    const isFollowUpActivity = (log) => {
+      const taskName = log?.taskTo || log?.taskId?.taskName || log?.taskBy?.taskName || "";
+      return String(taskName).trim().toLowerCase().replace(/\s+/g, "") === "followup";
+    };
+    const latestFollowUp = [...(lead.activityLog || [])]
+      .reverse()
+      .find((log) => isFollowUpActivity(log) && (log?.submittedUser || log?.taskallocatedTo));
     const latestAllocation = [...(lead.activityLog || [])]
       .reverse()
       .find(
@@ -10716,7 +10736,7 @@ const getOptimizedAllocationLeads = async ({ status, branchObjectId }) => {
 
     return {
       ...lead,
-      allocatedTo: latestAllocation?.taskallocatedTo || null,
+      allocatedTo: latestFollowUp?.taskallocatedTo || latestFollowUp?.submittedUser || latestAllocation?.taskallocatedTo || null,
       allocatedBy: latestAllocation?.taskallocatedBy || null,
     };
   });
@@ -11525,7 +11545,7 @@ export const updateReallocation = async (req, res) => {
     // const branchObjectId = new mongoose.Types.ObjectId(selectedbranch)
     const { selectedItem, formData } = req.body;
     const currentLead = await LeadMaster.findById(selectedItem?._id)
-      .select("activityLog leadFor reallocatedTo followupClosed")
+      .select("activityLog leadFor reallocatedTo followupClosed isZeroAmountLead zeroAmountTask allocationType")
       .lean();
 
     if (!currentLead) {
@@ -11558,9 +11578,26 @@ export const updateReallocation = async (req, res) => {
       String(requiredFirstStage) !== codingAndQcTaskId &&
       String(latestActivity?.taskBy || "") === String(followupClosingTask?._id || "")
     );
+    const initialZeroAmountTaskId = currentLead.isZeroAmountLead
+      ? currentLead.zeroAmountTask
+      : null;
+    const hasCompletedInitialZeroAmountTask = initialZeroAmountTaskId &&
+      (currentLead.activityLog || []).some((log) => {
+        const isInitialTask =
+          String(log?.taskId || "") === String(initialZeroAmountTaskId) ||
+          String(log?.taskBy || "") === String(initialZeroAmountTaskId);
+        return isInitialTask &&
+          (log?.taskClosed === true ||
+            log?.taskStatus === "Completed" ||
+            Boolean(log?.taskCompletedAt));
+      });
+    // The direct task selected while creating a zero-amount lead is its first
+    // assignment and cannot be changed until that task is completed.
     const effectiveAllocationTypeId = mustUseFirstStage
       ? String(requiredFirstStage)
-      : allocationTypeId || allocationType;
+      : initialZeroAmountTaskId && !hasCompletedInitialZeroAmountTask
+        ? String(initialZeroAmountTaskId)
+        : allocationTypeId || allocationType;
     const effectiveAllocationTask = await Task.findById(effectiveAllocationTypeId)
       .select("_id taskName")
       .lean();
@@ -11569,9 +11606,9 @@ export const updateReallocation = async (req, res) => {
       return res.status(400).json({ message: "Invalid allocation type" });
     }
 
-    const effectiveAllocationName = mustUseFirstStage
-      ? effectiveAllocationTask.taskName
-      : allocationName;
+    // Use the validated task record, rather than a client-provided display
+    // name, so the activity log always remains in the same tile as its task.
+    const effectiveAllocationName = effectiveAllocationTask.taskName;
     const isCodingAndQcReallocation =
       String(effectiveAllocationTypeId) === codingAndQcTaskId;
     let allocatedToModel;
@@ -16615,7 +16652,20 @@ export const GetResearchAndDevelopmentLeads = async (req, res) => {
 
     const match = {
       leadLost: { $ne: true },
-      activityLog: { $elemMatch: { followupClosed: true, taskTo: "followup" } }
+      // A standard Coding & QC lead enters after Follow-Up is closed. A
+      // zero-amount lead can be sent directly to Coding & QC at creation, so
+      // it has no Follow-Up row and must be admitted by its direct task.
+      $or: [
+        {
+          activityLog: {
+            $elemMatch: { followupClosed: true, taskTo: "followup" }
+          }
+        },
+        {
+          isZeroAmountLead: true,
+          zeroAmountTask: codingAndQcTaskId
+        }
+      ]
     };
 
     if (branchId) {
@@ -16674,7 +16724,15 @@ export const GetResearchAndDevelopmentLeads = async (req, res) => {
       {
         $set: {
           isCodingAndQcAllocation: {
-            $eq: ["$allocationType", codingAndQcTaskId]
+            $or: [
+              { $eq: ["$allocationType", codingAndQcTaskId] },
+              {
+                $and: [
+                  { $eq: ["$isZeroAmountLead", true] },
+                  { $eq: ["$zeroAmountTask", codingAndQcTaskId] }
+                ]
+              }
+            ]
           }
         }
       },
