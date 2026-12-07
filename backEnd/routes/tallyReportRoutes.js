@@ -466,7 +466,7 @@ function enrichExcelCustomer(record) {
   const inferredState = postalState || stateFromTaxNumber(record.tin) || stateFromTaxNumber(record.Gstno) || (useDefault ? "Kerala" : "")
   record.State ||= inferredState
   if (inferredState) record.Country ||= "India"
-  record.location ||= postal?.district || ""
+  record.location = postal?.district || record.location || (!record.Pincode ? "Kerala" : "")
   return record
 }
 
@@ -478,16 +478,17 @@ router.get("/import-branches", async (req, res) => {
   }
 })
 
-router.post("/imports", (req, res) => {
+router.post("/imports", express.json({ limit: "64mb" }), (req, res) => {
   const { data, rowNumbers, exportColumns, branchId } = req.body || {}
-  if (!Array.isArray(data) || !data.length || data.length > 10000) {
-    return res.status(400).json({ message: "Provide 1 to 10,000 Excel customer rows." })
+  const maxRows = 100_000
+  if (!Array.isArray(data) || !data.length || data.length > maxRows) {
+    return res.status(400).json({ message: "Provide 1 to 100,000 Excel customer rows." })
   }
   if (branchId !== undefined && !isId(branchId)) {
     return res.status(400).json({ message: "Choose a valid branch for the Excel import." })
   }
   if (rowNumbers !== undefined && (!Array.isArray(rowNumbers) || rowNumbers.length !== data.length ||
-      rowNumbers.some((row, index) => !Number.isInteger(row) || row < 2 || row > 10001 || (index > 0 && row <= rowNumbers[index - 1])))) {
+      rowNumbers.some((row, index) => !Number.isInteger(row) || row < 2 || row > maxRows + 1 || (index > 0 && row <= rowNumbers[index - 1])))) {
     return res.status(400).json({ message: "Invalid Excel row numbers." })
   }
   if (exportColumns !== undefined && (!Array.isArray(exportColumns) || !exportColumns.length || exportColumns.length > 50 ||

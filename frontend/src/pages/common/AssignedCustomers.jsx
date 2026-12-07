@@ -5,17 +5,18 @@ import { softwareTrades } from "../../utils/softwareTrades"
 
 const endpoint = "/reports/assigned-customers"
 const notYetCalledOutcome = "Not Yet Called"
+const priorityOutcomes = ["Not Interested", "Do Not Call", "Convert to Lead"]
 const emptyCall = {
   outcome: "", followUpDate: "", remarks: "",
   softwareTrade: "", currentSoftware: "", serialNumber: "",
 }
 const outcomeTiles = [
-  [notYetCalledOutcome, "border-slate-300 bg-slate-100 text-slate-900"],
-  ["Interested", "border-emerald-200 bg-emerald-50 text-emerald-900"],
   ["Not Interested", "border-rose-200 bg-rose-50 text-rose-900"],
-  ["No Answer", "border-amber-200 bg-amber-50 text-amber-900"],
   ["Do Not Call", "border-red-300 bg-red-100 text-red-950"],
   ["Convert to Lead", "border-sky-200 bg-sky-50 text-sky-900"],
+  [notYetCalledOutcome, "border-slate-300 bg-slate-100 text-slate-900"],
+  ["Interested", "border-emerald-200 bg-emerald-50 text-emerald-900"],
+  ["No Answer", "border-amber-200 bg-amber-50 text-amber-900"],
 ]
 const inputClass = "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
 const avatarTones = [
@@ -32,6 +33,11 @@ export default function AssignedCustomers() {
   const [selected, setSelected] = useState(null)
   const [draft, setDraft] = useState(emptyCall)
   const interested = report.outcomeGroups?.Interested?.includes(draft.outcome)
+  const outcomeGroups = report.outcomeGroups ?? {}
+  const dropdownGroups = [
+    ...priorityOutcomes.filter(outcome => Object.hasOwn(outcomeGroups, outcome)),
+    ...Object.keys(outcomeGroups).filter(outcome => !priorityOutcomes.includes(outcome)),
+  ]
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [loadError, setLoadError] = useState("")
@@ -181,7 +187,7 @@ export default function AssignedCustomers() {
         <div className="flex min-h-0 min-w-0 flex-col gap-4">
           <h1 className="shrink-0 text-xl font-bold tracking-tight text-slate-950">Call List</h1>
           <div className="grid shrink-0 auto-rows-fr grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6" aria-label="Call outcomes">
-            {outcomeTiles.map(([outcome, tone]) => (
+            {outcomeTiles.map(([outcome, tone], index) => (
               <button key={outcome} type="button" disabled={saving} aria-pressed={historyOutcome === outcome}
                 onClick={() => {
                   setHistoryOutcome(current => current === outcome ? "" : outcome)
@@ -189,7 +195,7 @@ export default function AssignedCustomers() {
                   changePage([null])
                 }}
                 className={`flex min-h-16 min-w-0 flex-col justify-between gap-1 rounded-xl border px-3 py-2.5 text-left shadow-sm hover:shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${tone} ${historyOutcome === outcome ? "ring-2 ring-indigo-600" : ""}`}>
-                <span className="block text-xs font-semibold">{outcome}</span>
+                <span className={`block text-xs ${index < 3 ? "font-bold" : "font-semibold"}`}>{outcome}</span>
                 <span className="text-xl font-bold tracking-tight tabular-nums">{loadError ? "—" : report.outcomeCounts[outcome] ?? (loading ? "—" : 0)}</span>
               </button>
             ))}
@@ -214,9 +220,11 @@ export default function AssignedCustomers() {
                       {history.data.map(call => <tr key={call._id} className="even:bg-slate-50/70 hover:bg-blue-50">
                         <td className="max-w-48 break-words px-4 py-2 font-semibold text-slate-950">{call.customerName}</td>
                         <td className="px-4 py-2 tabular-nums">{call.createdAt ? new Date(call.createdAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "—"}</td>
-                        <td className="px-4 py-2">
-                          {call.status ?? call.outcome}
-                          {call.status && call.status !== call.outcome && <div className="text-xs text-slate-600">{call.outcome}</div>}
+                        <td className="max-w-48 break-words px-4 py-2">
+                          <div className="font-semibold text-slate-950">{call.status ?? call.outcome}</div>
+                          {call.status && call.outcome && call.status !== call.outcome && (
+                            <div className="mt-1 text-xs text-slate-600">{call.outcome}</div>
+                          )}
                         </td>
                         <td className="px-4 py-2 tabular-nums">{call.followUpDate ? new Date(call.followUpDate).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "—"}</td>
                         <td className="max-w-64 whitespace-pre-wrap break-words px-4 py-2">
@@ -264,10 +272,10 @@ export default function AssignedCustomers() {
                     <label className="block min-w-0 text-sm font-medium">Call outcome
                       <select required value={draft.outcome} onChange={event => setDraft({ ...draft, outcome: event.target.value })} className={inputClass}>
                         <option value="">Select outcome</option>
-                        {Object.entries(report.outcomeGroups ?? {}).map(([tile, outcomes]) => outcomes.length === 1
-                          ? <option key={tile}>{outcomes[0]}</option>
+                        {dropdownGroups.map(tile => outcomeGroups[tile].length === 1
+                          ? <option key={tile} className={priorityOutcomes.includes(tile) ? "font-semibold" : undefined}>{outcomeGroups[tile][0]}</option>
                           : <optgroup key={tile} label={tile}>
-                            {outcomes.map(outcome => <option key={outcome}>{outcome}</option>)}
+                            {outcomeGroups[tile].map(outcome => <option key={outcome}>{outcome}</option>)}
                           </optgroup>)}
                       </select>
                     </label>

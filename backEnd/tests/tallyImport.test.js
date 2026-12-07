@@ -488,8 +488,9 @@ test("Tally push accepts the new customer fields without a serial or mobile", as
   assert.equal(excelUpload.status, 200)
   assert.equal((await Customer.findOne({ Tallyserialno: "000124" }).lean()).location, "Central Delhi")
   assert.equal((await Customer.findOne({ Tallyserialno: "000125" }).lean()).Country, "India")
-  assert.equal((await Customer.findOne({ Tallyserialno: "000126" }).lean()).location, "Existing location")
+  assert.equal((await Customer.findOne({ Tallyserialno: "000126" }).lean()).location, "Central Delhi")
   assert.equal((await Customer.findOne({ Tallyserialno: "000127" }).lean()).location, "")
+  assert.equal((await Customer.findOne({ Tallyserialno: "000125" }).lean()).location, "Kerala")
   for (const [serial, state, country] of [
     ["000124", "Delhi", "India"],
     ["000125", "Kerala", "India"],

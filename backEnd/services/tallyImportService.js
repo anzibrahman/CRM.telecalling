@@ -44,9 +44,11 @@ export function ensureTallyIndexes() {
 }
 
 export function publicJob(job) {
+  const requestId = job.requestId?.split(":").at(-1);
   return {
     id: job._id,
     status: job.status,
+    progressId: job.importMethod === "excel" && requestId?.startsWith("progress-") ? requestId : undefined,
     branch: job.branch,
     branchId: job.branchId,
     total: job.total,
@@ -92,7 +94,10 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
     )
       throw httpError(415, "Compressed uploads are not supported.");
     const suppliedRequestId = req.get("Idempotency-Key");
-    const requestId = suppliedRequestId || randomUUID();
+    const progressId = excelImport ? req.body.progressId : undefined;
+    if (progressId !== undefined && (typeof progressId !== "string" || !/^progress-[a-f0-9]{32}$/.test(progressId)))
+      throw httpError(400, "Invalid Excel import progress ID.");
+    const requestId = progressId || suppliedRequestId || randomUUID();
     const checksum = (req.get("X-Content-SHA256") || "").toLowerCase();
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(requestId))
       throw httpError(
@@ -153,6 +158,7 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
       branch,
       branchId: branches[0]._id,
       importMethod: excelImport ? "excel" : "api",
+      ...(progressId ? { total: req.body.data.length } : {}),
     });
     const hash = createHash("sha256");
     let pending = Buffer.alloc(0),
@@ -183,8 +189,9 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
       const result = await TallyImport.updateOne(
         { _id: job._id, status: "uploading" },
         { $set: {
-          total: count, batchCount, heartbeatAt: new Date(),
+          total: progressId ? req.body.data.length : count, batchCount, heartbeatAt: new Date(),
           ...(excelImport ? { processed, nextBatch: batchCount } : {}),
+          ...(progressId ? { skipped: skippedRows.length } : {}),
         } },
       );
       if (!result.matchedCount)
@@ -285,7 +292,7 @@ export async function stageTallyImport(req, res, bodyStream, excelImport) {
           skipped: skippedRows.length,
           duplicateSkipped: skippedRows.filter(row => row.duplicate).length,
           checksum: actualChecksum,
-          total: excelImport ? processed : count,
+          total: progressId ? req.body.data.length : excelImport ? processed : count,
           batchCount,
         },
       },

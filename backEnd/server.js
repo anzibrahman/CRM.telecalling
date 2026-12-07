@@ -582,7 +582,10 @@ app.use(cors(corsOptions))
 // Authenticate integration requests before any potentially large body parsing.
 app.use("/api/integrations/tally/v1", tallyRoutes)
 app.use("/api/integrations/marg/v1", margRoutes)
-app.use(express.json({ limit: "20mb" }))
+const isTallyExcelImport = req => req.method === "POST" && /^\/api\/reports\/tally-customers\/imports\/?$/i.test(req.path)
+const parseJson = express.json({ limit: "20mb" })
+// The Excel import route parses its larger body after checking administrator access.
+app.use((req, res, next) => isTallyExcelImport(req) ? next() : parseJson(req, res, next))
 app.use(express.urlencoded({ extended: true, limit: "20mb" }))
 app.use(cookieParser())
 
@@ -661,6 +664,9 @@ io.on("connection", (socket) => {
    ERROR HANDLER (LAST)
 ================================ */
 app.use((err, req, res, next) => {
+  if (isTallyExcelImport(req) && err.type === "entity.too.large") {
+    return res.status(413).json({ message: "The Excel import exceeds the 64 MiB request limit." })
+  }
   console.error(err.stack)
   res.status(500).json({ message: "Something broke!" })
 })

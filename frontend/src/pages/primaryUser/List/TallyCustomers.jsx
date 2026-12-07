@@ -182,6 +182,10 @@ export default function TallyCustomers() {
   const [busyAction, setBusyAction] = useState(null)
   const busy = busyAction !== null
   const importing = busyAction === "import"
+  const [allocationProgress, setAllocationProgress] = useState(null)
+  const [importProgressId, setImportProgressId] = useState(null)
+  const activeImport = importProgressId ? jobs.find(job => job.progressId === importProgressId) : undefined
+  const checkedRows = activeImport ? activeImport.processed + activeImport.skipped : 0
   const [actionError, setActionError] = useState("")
   const [notice, setNotice] = useState("")
   const [importDialogOpen, setImportDialogOpen] = useState(false)
@@ -229,6 +233,8 @@ export default function TallyCustomers() {
 
   async function allocate() {
     const hasRange = Boolean(start.trim() || end.trim())
+    let allocatedSoFar = 0
+    let allocationTotal = 0
     setActionError("")
     setNotice("")
     if (hasRange && !validRange) {
@@ -236,6 +242,7 @@ export default function TallyCustomers() {
       return
     }
     setBusyAction("allocate")
+    setAllocationProgress({ phase: hasRange ? "searching" : "allocating", completed: 0, total: 0, found: 0, allocated: 0 })
     try {
       const customerIds = new Set(selected)
       if (hasRange) {
@@ -248,6 +255,7 @@ export default function TallyCustomers() {
           for (const row of reportList(data)) {
             if (!row.isAllocated) customerIds.add(row._id)
           }
+          setAllocationProgress(previous => ({ ...previous, found: customerIds.size }))
           after = data.nextCursor
         } while (after)
       }
@@ -255,16 +263,26 @@ export default function TallyCustomers() {
         setActionError("No pending customers match this selection.")
         return
       }
-      const { data } = await api.post("/reports/tally-customers/assign", {
-        staffId, customerIds: [...customerIds], pendingOnly: true,
-        ...(branchFilter ? { branch: branchFilter } : {}),
-        ...(gstFilter ? { gst: gstFilter } : {}),
-      })
-      if (!Number.isInteger(data?.assigned) || data.assigned < 1) {
-        setActionError("The CRM API did not confirm the allocation. Check that the connected backend has the Tally allocation update.")
+      const ids = [...customerIds]
+      allocationTotal = ids.length
+      setAllocationProgress({ phase: "allocating", completed: 0, total: allocationTotal, found: allocationTotal, allocated: 0 })
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        const { data } = await api.post("/reports/tally-customers/assign", {
+          staffId, customerIds: ids.slice(offset, offset + 100), pendingOnly: true,
+          ...(branchFilter ? { branch: branchFilter } : {}),
+          ...(gstFilter ? { gst: gstFilter } : {}),
+        })
+        if (!Number.isInteger(data?.assigned) || data.assigned < 0) {
+          throw new Error("The CRM API did not confirm allocation. Check that the connected backend has the Tally allocation update.")
+        }
+        allocatedSoFar += data.assigned
+        setAllocationProgress({ phase: "allocating", completed: Math.min(offset + 100, allocationTotal), total: allocationTotal, found: allocationTotal, allocated: allocatedSoFar })
+      }
+      if (!allocatedSoFar) {
+        setActionError("No matching pending customers found.")
         return
       }
-      setNotice(`Allocated ${data.assigned} customer(s) to ${staff.find(member => member._id === staffId)?.name}.`)
+      setNotice(`Allocated ${allocatedSoFar} customer(s) to ${staff.find(member => member._id === staffId)?.name}.`)
       setSelected(new Set())
       setStart("")
       setEnd("")
@@ -274,15 +292,18 @@ export default function TallyCustomers() {
       const response = err.response
       const message = response?.data?.message
       if (typeof message === "string" && message) {
-        setActionError(message)
+        setActionError(allocatedSoFar ? `${message} ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : message)
+      } else if (err.message?.startsWith("The CRM API did not confirm allocation.")) {
+        setActionError(`${err.message}${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
       } else if (response?.status === 404 || response?.status === 405) {
-        setActionError("Tally allocation is unavailable on the connected CRM backend. Deploy the Tally allocation update to that backend.")
+        setActionError(`Tally allocation is unavailable on the connected CRM backend. Deploy the Tally allocation update to that backend.${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
       } else if (!response) {
-        setActionError("Could not reach the CRM API to confirm allocation. Check your connection and try again.")
+        setActionError(`Could not reach the CRM API to confirm allocation. Check your connection and try again.${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
       } else {
-        setActionError(`The CRM API could not confirm allocation (HTTP ${response.status}).`)
+        setActionError(`The CRM API could not confirm allocation (HTTP ${response.status}).${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
       }
-    } finally { setBusyAction(null) }
+      if (allocatedSoFar) setRefresh(value => value + 1)
+    } finally { setBusyAction(null); setAllocationProgress(null) }
   }
 
   async function importExcel(file, branchId) {
@@ -294,9 +315,13 @@ export default function TallyCustomers() {
     try {
       if (file.size > 10 * 1024 * 1024) throw new Error("Choose an Excel file up to 10 MiB.")
       const XLSX = await import("xlsx")
-      const workbook = XLSX.read(await file.arrayBuffer(), { sheets: 0, sheetRows: 10002 })
+      const maxRows = 100_000
+      const workbook = XLSX.read(await file.arrayBuffer(), { sheets: 0, sheetRows: maxRows + 2 })
       const sheet = workbook.Sheets[workbook.SheetNames[0]]
       if (!sheet) throw new Error("The workbook has no worksheets.")
+      if (XLSX.utils.decode_range(sheet["!fullref"] || sheet["!ref"] || "A1").e.r > maxRows) {
+        throw new Error("Excel import supports up to 100,000 rows below the header.")
+      }
       const sheetRows = XLSX.utils.sheet_to_json(sheet, {
         header: 1, raw: false, defval: "", blankrows: true,
       })
@@ -304,9 +329,6 @@ export default function TallyCustomers() {
       const [heading, ...records] = sheetRows.map((cells, index) => ({ cells, number: firstRow + index }))
         .filter(({ cells }) => cells.some(cell => cell !== ""))
       const headers = heading?.cells ?? []
-      if (XLSX.utils.decode_range(sheet["!fullref"] || sheet["!ref"] || "A1").e.r >= 10001) {
-        throw new Error("Excel import supports up to 10,000 rows below the header.")
-      }
       const normalizedHeaders = headers.map(header => String(header).trim().toLowerCase())
       const keys = normalizedHeaders.map(header => excelFields.includes(header) ? header : importColumns.find(([key, label]) =>
         [key.toLowerCase(), label.toLowerCase()].includes(header)
@@ -326,8 +348,11 @@ export default function TallyCustomers() {
         if (newFormat && !record.location && cityIndex >= 0) record.location = row[cityIndex] || ""
         return record
       })
+      const progressId = `progress-${Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")}`
+      setImportProgressId(progressId)
       const { data } = await api.post("/reports/tally-customers/imports", {
         data: rows,
+        progressId,
         branchId,
         rowNumbers: records.map(row => row.number),
         exportColumns: keys.flatMap((key, index) => key ? [{ key, label: String(headers[index]) }] : []),
@@ -338,13 +363,14 @@ export default function TallyCustomers() {
       setRefresh(value => value + 1)
       if (data.status === "completed") {
         const duplicates = data.duplicateSkipped > 0 ? ` (${data.duplicateSkipped.toLocaleString()} due to duplicate data)` : ""
-        setNotice(`Excel import completed. ${data.processed.toLocaleString()} rows processed · ${data.skipped.toLocaleString()} skipped${duplicates}.`)
+        setNotice(`Excel import completed. ${data.processed.toLocaleString()} rows saved · ${data.skipped.toLocaleString()} skipped${duplicates}.`)
       } else {
         setActionError(data.error || "Excel import failed.")
       }
     } catch (err) {
       setActionError(err.response?.data?.message || err.message || "Unable to import Excel file.")
     } finally {
+      setImportProgressId(null)
       setBusyAction(null)
     }
   }
@@ -393,11 +419,11 @@ export default function TallyCustomers() {
       } catch (err) {
         if (!controller.signal.aborted) setProgressError(err.response?.data?.message || "Unable to load import progress.")
       }
-      if (!controller.signal.aborted) timer = setTimeout(load, 5000)
+      if (!controller.signal.aborted) timer = setTimeout(load, importProgressId ? 1500 : 5000)
     }
     load()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [])
+  }, [importProgressId])
 
   return (
     <section className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#ADD8E6] p-3 text-xs text-slate-900 md:p-4">
@@ -463,6 +489,23 @@ export default function TallyCustomers() {
         </button>
       </div>
       {importDialogOpen && <ExcelImportDialog onImport={importExcel} onClose={() => setImportDialogOpen(false)} />}
+      {importing && <div className="mb-3 rounded-lg border border-slate-200 bg-white px-3 py-2">
+        <div role="status" className="tabular-nums">
+          {activeImport ? <>
+            <p>{checkedRows.toLocaleString()} / {activeImport.total.toLocaleString()} rows checked ({Math.floor(100 * checkedRows / activeImport.total)}%)</p>
+            <p>{activeImport.processed.toLocaleString()} saved · {activeImport.skipped.toLocaleString()} skipped</p>
+          </> : <p>{importProgressId ? "Starting import…" : "Preparing Excel file…"}</p>}
+        </div>
+        <progress className="mt-2 w-full" aria-label="Excel import progress" max={activeImport?.total} value={activeImport ? checkedRows : undefined} />
+      </div>}
+      {busyAction === "allocate" && allocationProgress && <div className="mb-3 rounded-lg border border-slate-200 bg-white px-3 py-2">
+        <div role="status" aria-live="polite" className="tabular-nums">
+          {allocationProgress.phase === "searching"
+            ? <p>Finding customers… {allocationProgress.found.toLocaleString()} found</p>
+            : <p>Processed {allocationProgress.completed.toLocaleString()} / {allocationProgress.total.toLocaleString()} customers ({Math.floor(100 * allocationProgress.completed / allocationProgress.total)}%) · {allocationProgress.allocated.toLocaleString()} allocated</p>}
+        </div>
+        <progress className="mt-2 w-full" aria-label="Customer allocation progress" max={allocationProgress.total || undefined} value={allocationProgress.phase === "allocating" ? allocationProgress.completed : undefined} />
+      </div>}
       {notice && <p role="status" className="mb-3 text-slate-700">{notice}</p>}
       {actionError && <p role="alert" className="mb-3 text-red-700">{actionError}</p>}
       {skippedJob && <SkippedImportRows key={skippedJob.id} job={skippedJob} onClose={() => setSkippedJob(null)} />}
@@ -530,9 +573,9 @@ export default function TallyCustomers() {
             <li key={job.id} className="border-b pb-2 text-xs">
               <div className="flex flex-wrap justify-between gap-2">
                 <span>{new Date(job.createdAt).toLocaleString()}{job.branch && ` · ${job.branch}`} · <strong>{job.status}</strong></span>
-                <span>{job.processed.toLocaleString()} / {job.total.toLocaleString()} rows processed</span>
+                <span>{(job.processed + (job.progressId ? job.skipped : 0)).toLocaleString()} / {job.total.toLocaleString()} rows {job.progressId ? "checked" : "processed"}</span>
               </div>
-              <progress className="mt-2 w-full" aria-label={`Import ${job.status}`} max={Math.max(job.total, 1)} value={job.processed} />
+              <progress className="mt-2 w-full" aria-label={`Import ${job.status}`} max={Math.max(job.total, 1)} value={job.processed + (job.progressId ? job.skipped : 0)} />
               {job.error && <p className="text-red-700">{job.error}</p>}
               {job.skipped > 0 && <p>{job.skipped.toLocaleString()} rows skipped</p>}
             </li>
