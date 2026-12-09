@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { useSelector } from "react-redux"
 import { FiChevronLeft, FiChevronRight, FiDownload, FiLoader, FiSearch } from "react-icons/fi"
 import api from "../../../api/api"
 
@@ -169,6 +170,8 @@ function SkippedImportRows({ job, onClose }) {
 }
 
 export default function TallyCustomers() {
+  const canManage = useSelector(state => state.auth.user?.role === "Admin")
+  const columnCount = columns.length + (canManage ? 2 : 1)
   const [rows, setRows] = useState([])
   const [jobs, setJobs] = useState([])
   const [cursors, setCursors] = useState([null])
@@ -220,6 +223,7 @@ export default function TallyCustomers() {
   }, [pageSelected, pendingIds.length])
 
   useEffect(() => {
+    if (!canManage) return
     const controller = new AbortController()
     api.get("/reports/tally-customers/staff", { signal: controller.signal })
       .then(({ data }) => {
@@ -229,7 +233,7 @@ export default function TallyCustomers() {
         if (!controller.signal.aborted) setActionError(reportLoadError(error, "Unable to load staff."))
       })
     return () => controller.abort()
-  }, [])
+  }, [canManage])
 
   function toggleSelection(ids, checked) {
     setSelected(previous => {
@@ -413,6 +417,7 @@ export default function TallyCustomers() {
   }, [cursor, refresh, search, rangeStart, rangeEnd, branchFilter, gstFilter, allocationFilter])
 
   useEffect(() => {
+    if (!canManage) return
     const controller = new AbortController()
     let timer
     const load = async () => {
@@ -428,7 +433,7 @@ export default function TallyCustomers() {
     }
     load()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [importProgressId])
+  }, [canManage, importProgressId])
 
   return (
     <section className="flex h-full min-h-0 flex-col overflow-y-auto bg-[#ADD8E6] p-3 text-xs text-slate-900 md:p-4">
@@ -479,6 +484,7 @@ export default function TallyCustomers() {
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">End to
           <input type="text" inputMode="numeric" maxLength={200} value={end} disabled={busy} onChange={event => { setEnd(event.target.value); setCursors([null]); setSelected(new Set()) }} placeholder="Last row no." className={`${fieldClass} w-36 font-normal`} />
         </label>
+        {canManage && <>
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">Allocated to
           <select value={staffId} disabled={busy} onChange={event => setStaffId(event.target.value)} className={`${fieldClass} w-40 font-normal`}>
             <option value="">Select staff</option>
@@ -492,6 +498,7 @@ export default function TallyCustomers() {
           {importing ? <FiLoader aria-hidden="true" className="motion-safe:animate-spin" /> : <FiDownload aria-hidden="true" />}
           <span aria-live="polite">{importing ? "Importing…" : "Import"}</span>
         </button>
+        </>}
       </div>
       {importDialogOpen && <ExcelImportDialog onImport={importExcel} onClose={() => setImportDialogOpen(false)} />}
       {importing && <div className="mb-3 rounded-lg border border-slate-200 bg-white px-3 py-2">
@@ -538,12 +545,12 @@ export default function TallyCustomers() {
           <caption className="sr-only">Tally customer contact and address details</caption>
           <thead className="sticky top-0 z-10 bg-slate-100 text-blue-950 shadow-sm">
             <tr className="border-b border-slate-300">
-              <th scope="col" className="pl-3">
+              {canManage && <th scope="col" className="pl-3">
                 <input ref={pageCheckbox} type="checkbox" className="size-4 align-middle accent-blue-700"
                   aria-label="Select all pending customers on this page" disabled={loading || busy || validRange || !pendingIds.length}
                   checked={pendingIds.length > 0 && pageSelected === pendingIds.length}
                   onChange={event => toggleSelection(pendingIds, event.target.checked)} />
-              </th>
+              </th>}
               <th scope="col" className="whitespace-nowrap px-2.5 py-2 text-right font-semibold">Sl. No.</th>
               {columns.map(([key, label]) => (
                 <th scope="col" key={key} className="whitespace-nowrap px-2.5 py-2 font-semibold">
@@ -553,15 +560,15 @@ export default function TallyCustomers() {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200/80">
-            {loading ? <tr><td colSpan={columns.length + 2} className="p-10 text-center text-slate-500">Loading customer details…</td></tr> : rows.length ? rows.map((row, index) => (
+            {loading ? <tr><td colSpan={columnCount} className="p-10 text-center text-slate-500">Loading customer details…</td></tr> : rows.length ? rows.map((row, index) => (
               <tr key={row._id} className={`align-middle ${row.isAllocated ? "[&>td]:bg-gradient-to-b [&>td]:from-blue-300 [&>td]:to-blue-100" : "even:bg-slate-50/70 hover:bg-blue-50"}`}>
-                <td className="py-2 pl-3">
+                {canManage && <td className="py-2 pl-3">
                   <input type="checkbox" className="size-4 align-middle accent-blue-700"
                     aria-label={row.isAllocated ? `${row.Customer} is already allocated` : `Select ${row.Customer}`}
                     disabled={busy || validRange || row.isAllocated}
                     checked={!row.isAllocated && (validRange || selected.has(row._id))}
                     onChange={event => toggleSelection([row._id], event.target.checked)} />
-                </td>
+                </td>}
                 <td className="px-2.5 py-2 text-right tabular-nums text-slate-600">{rowOffset + index + 1}</td>
                 {columns.map(([key]) => (
                   <td key={key} className={`break-words px-2.5 py-2 ${customerCellStyles[key] ?? "min-w-20 max-w-40"}`}>
@@ -570,7 +577,7 @@ export default function TallyCustomers() {
                   </td>
                 ))}
               </tr>
-            )) : <tr><td colSpan={columns.length + 2} className="p-10 text-center"><p className="font-medium">{error ? "Customer details unavailable" : search.trim() || branchFilter || gstFilter || validRange ? "No matching customers" : allocationFilter === "pending" ? "No pending customers" : "No customers"}</p><p className="mt-2 text-xs text-slate-500">{error ? "Try refreshing the report." : search.trim() || branchFilter || gstFilter || validRange ? "Change or clear the filters." : "Newly imported customers will appear here when they are available to allocate."}</p></td></tr>}
+            )) : <tr><td colSpan={columnCount} className="p-10 text-center"><p className="font-medium">{error ? "Customer details unavailable" : search.trim() || branchFilter || gstFilter || validRange ? "No matching customers" : allocationFilter === "pending" ? "No pending customers" : "No customers"}</p><p className="mt-2 text-xs text-slate-500">{error ? "Try refreshing the report." : search.trim() || branchFilter || gstFilter || validRange ? "Change or clear the filters." : "Newly imported customers will appear here when they are available to allocate."}</p></td></tr>}
           </tbody>
         </table>
       </div>
@@ -581,7 +588,7 @@ export default function TallyCustomers() {
         </span>
         <button type="button" aria-label="Next page" disabled={loading || !nextCursor} onClick={() => setCursors(value => [...value, nextCursor])} className={pageButtonClass}><FiChevronRight aria-hidden="true" /></button>
       </div>
-      <details className="mt-2 shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2">
+      {canManage && <details className="mt-2 shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2">
         <summary className="cursor-pointer text-xs font-semibold">Sync activity <span className="ml-2 font-normal text-slate-500">Latest 5 imports</span></summary>
         {progressError && <p role="alert" className="mt-2 text-red-700">{progressError}</p>}
         {!jobs.length && !progressError && <p className="mt-2 text-xs text-slate-500">No imports received yet.</p>}
@@ -598,7 +605,7 @@ export default function TallyCustomers() {
             </li>
           ))}
         </ul>
-      </details>
+      </details>}
     </section>
   )
 }

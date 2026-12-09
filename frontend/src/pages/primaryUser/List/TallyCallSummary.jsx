@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { useSelector } from "react-redux"
 import { FiArrowRight, FiClock, FiCornerUpRight, FiPhone, FiPhoneMissed, FiPhoneOff, FiThumbsDown, FiThumbsUp, FiUsers } from "react-icons/fi"
 import api from "../../../api/api"
 
@@ -31,7 +32,7 @@ const dateFilters = [
   ["all", "All time"],
 ]
 
-function CallDetails({ detail, staff, period, date, branch, onClose, onTransferred }) {
+function CallDetails({ detail, staff, period, date, branch, canManage, onClose, onTransferred }) {
   const dialog = useRef(null)
   const transferRequest = useRef(null)
   const [detailPeriod, setDetailPeriod] = useState(period)
@@ -163,6 +164,7 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
           }} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
         </label>}
       </div>
+      {canManage && <>
       <section aria-labelledby="transfer-settings-title" className="mx-3 mt-3 shrink-0 rounded-2xl border border-slate-200 bg-white p-4 text-sm shadow-sm sm:mx-5">
         <h3 id="transfer-settings-title" className="mb-3 font-semibold text-slate-950">Transfer settings</h3>
         <div className="grid gap-4 xl:grid-cols-2">
@@ -220,23 +222,24 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
           {saving ? "Reassigning…" : selectAll ? "Reassign all matches" : "Reassign selected"}
         </button>
       </div>
+      </>}
       {notice && <p role="status" className="px-5 py-2 text-sm text-emerald-700">{notice}</p>}
       {saveError && <p role="alert" className="px-5 py-2 text-sm text-red-700">{saveError}</p>}
       {loadError ? <p role="alert" className="p-5 text-sm text-red-700">{loadError}</p>
         : !page ? <p role="status" className="p-5 text-sm">{detailNeedsDate && !detailDate ? `Select a ${detailPeriod} to see call details.` : "Loading call details…"}</p>
         : !page.data.length ? <p className="p-5 text-sm">No calls match this count.</p>
         : <div className="m-3 min-h-48 flex-1 overflow-auto rounded-2xl border border-slate-200 bg-white shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:m-5"
-            tabIndex={0} role="region" aria-label="Customers available for reassignment">
+            tabIndex={0} role="region" aria-label="Customer call details">
           <table className="w-full min-w-[840px] text-left text-sm">
             <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-100 text-xs text-blue-950"><tr>
-              {["Select", "Customer", "Outcome", "Details and remarks", "Follow-up (IST)", "Call staff", "Assigned staff"].map(label => (
+              {(canManage ? ["Select", "Customer", "Outcome", "Details and remarks", "Follow-up (IST)", "Call staff", "Assigned staff"] : ["Customer", "Outcome", "Details and remarks", "Follow-up (IST)", "Call staff", "Assigned staff"]).map(label => (
                 <th key={label} scope="col" className="px-4 py-3">{label}</th>
               ))}
             </tr></thead>
             <tbody className="divide-y divide-slate-200">
               {page.data.map(call => (
                 <tr key={call._id} className={`align-top ${canMove(call) && (selectAll || selected.has(call._id)) ? "bg-blue-50" : "even:bg-slate-50 hover:bg-blue-50/50"}`}>
-                  <td className="px-4 py-3">
+                  {canManage && <td className="px-4 py-3">
                     <input type="checkbox" aria-label={`Select call for ${call.customerName}`}
                       disabled={saving || selectAll || !canMove(call)}
                       checked={canMove(call) && (selectAll || selected.has(call._id))}
@@ -249,7 +252,7 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
                           return next
                         })
                       }} />
-                  </td>
+                  </td>}
                   <td className="px-4 py-3">
                     <div className="max-w-48 break-words font-semibold text-slate-950">{call.customerName}</div>
                     <div className="mt-1 text-xs text-slate-700">
@@ -284,6 +287,7 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
 }
 
 export default function TallyCallSummary() {
+  const canManage = useSelector(state => state.auth.user?.role === "Admin")
   const [report, setReport] = useState(null)
   const assignedStaff = report?.staff.filter(member => member.assignedCount > 0) ?? []
   const [error, setError] = useState("")
@@ -401,7 +405,7 @@ export default function TallyCallSummary() {
             </table>
           </div>}
       </section>
-      {detail && <CallDetails detail={detail} staff={report.staff} period={period} date={date} branch={branch} onClose={() => setDetail(null)} onTransferred={() => setSummaryRefresh(value => value + 1)} />}
+      {detail && <CallDetails detail={detail} staff={report.staff} period={period} date={date} branch={branch} canManage={canManage} onClose={() => setDetail(null)} onTransferred={() => setSummaryRefresh(value => value + 1)} />}
     </section>
   )
 }

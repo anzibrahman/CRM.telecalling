@@ -39,7 +39,12 @@ const gstFields = [
 ]
 const gstFilter = gst => gst === "with" ? { $or: gstFields } : { $nor: gstFields }
 router.use(authMiddleware)
-// The current integration is a single configured company and admin-only report.
+const staffReportPermissions = new Map([
+  ["/", "CustomerContacts"],
+  ["/call-summary", "CustomerCallsSummary"],
+  ["/call-summary/details", "CustomerCallsSummary"],
+])
+
 router.use(async (req, res, next) => {
   try {
     const userId = req.owner?.userId
@@ -49,9 +54,13 @@ router.use(async (req, res, next) => {
     // Login resolves users from both collections. Staff registration also
     // supports the Admin role; collection membership alone is not the role.
     const adminAccount = await models.Admin.findById(userId).select("role").lean()
-    const account = adminAccount || await models.Staff.findById(userId).select("role").lean()
+    const account = adminAccount || await models.Staff.findById(userId).select("role permissions").lean()
     if (account?.role !== "Admin") {
-      return res.status(403).json({ message: "Administrator access is required." })
+      const path = req.path.replace(/\/$/, "").toLowerCase() || "/"
+      const permission = req.method === "GET" ? staffReportPermissions.get(path) : undefined
+      if (account?.role !== "Staff" || !permission || account.permissions?.[0]?.[permission] !== true) {
+        return res.status(403).json({ message: "You do not have access to this report or action." })
+      }
     }
     req.tallySourceCompanyId = TALLY_COMPANY
     next()

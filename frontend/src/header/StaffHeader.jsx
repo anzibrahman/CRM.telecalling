@@ -217,7 +217,7 @@ export default function StaffHeader({
         to: "/staff/transaction/call-list",
         label: "Call List",
         icon: FiPhoneCall,
-        control: permissions.CallList ?? true
+        control: permissions.CallList === true
       },
       {
         to: "/staff/transaction/leave-application",
@@ -334,6 +334,18 @@ export default function StaffHeader({
             label: "Call Summary",
             icon: FiPhoneCall,
             control: permissions.Summary ?? false
+          },
+          {
+            to: "/staff/reports/customer-contacts",
+            label: "Customer List",
+            icon: FiPhoneCall,
+            control: permissions.CustomerContacts === true
+          },
+          {
+            to: "/staff/reports/tally-call-summary",
+            label: "Call List Summary",
+            icon: FiPhoneCall,
+            control: permissions.CustomerCallsSummary === true
           },
           {
             to: "/staff/reports/expiry-register",

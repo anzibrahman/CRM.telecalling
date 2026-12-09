@@ -1,5 +1,7 @@
 import ComingSoon from "../../pages/common/ComingSoon"
 import Summary from "../../pages/primaryUser/List/Summary"
+import TallyCustomers from "../../pages/primaryUser/List/TallyCustomers"
+import TallyCallSummary from "../../pages/primaryUser/List/TallyCallSummary"
 import ExpiredCustomer from "../../pages/primaryUser/List/ExpiredCustomer"
 import AccountSearch from "../../pages/primaryUser/List/AccountSearch"
 import leaveSummary from "../../components/primaryUser/LeaveSummary"
@@ -12,6 +14,8 @@ import IncentiveReport from "../../components/primaryUser/IncentiveReport"
 import ResearchandDevelopement from "../../pages/primaryUser/dashboard/ResearchandDevelopement"
 const staffreportsRoutes = [
   { path: "/staff/reports/summary", component: Summary },
+  { path: "/staff/reports/customer-contacts", component: TallyCustomers },
+  { path: "/staff/reports/tally-call-summary", component: TallyCallSummary },
   { path: "/staff/reports/expiry-register", component: ExpiredCustomer },
 
   { path: "/staff/reports/customer-contact", component: ComingSoon },

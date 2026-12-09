@@ -50,7 +50,7 @@ const UserPermissionList = ({ user, closeModal, refresh }) => {
     LostLeads: false,
     OwnLead: false,
     CallRegistration: false,
-    CallList: true,
+    CallList: false,
     SupportDepartment: false,
     LeaveApplication: false,
     SignUpCustomer: false,

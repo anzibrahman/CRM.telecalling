@@ -8119,6 +8119,15 @@ export const getYearlyStaffPerformance = async (year, frame, month, quarter) => 
 }
 export const UpdateUserPermission = async (req, res) => {
   try {
+    const userId = req.owner?.userId
+    if (!mongoose.isValidObjectId(userId)) {
+      return res.status(403).json({ message: "Administrator access is required." })
+    }
+    const account = await Admin.findById(userId).select("role").lean()
+      || await Staff.findById(userId).select("role").lean()
+    if (account?.role !== "Admin") {
+      return res.status(403).json({ message: "Administrator access is required." })
+    }
     const userPermissions = req.body
 
     const { Userid } = req.query
