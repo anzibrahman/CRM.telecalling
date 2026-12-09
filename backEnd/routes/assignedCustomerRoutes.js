@@ -13,7 +13,7 @@ const pageSize = 50
 const noCallsOutcome = "Not Yet Called"
 const noFollowUpDate = new Date(8_640_000_000_000_000)
 const callCursorPattern = /^(-?\d{1,16}):([a-f0-9]{24})$/i
-const customerFields = "_id Customer Company Contactperson Mobilenumber ContactNumber Emailid Address address2 address3 location State Pincode Tallyserialno"
+const customerFields = "_id Customer Company Contactperson Mobilenumber ContactNumber Phone2 Gstno gstNo Emailid Address address2 address3 location State Pincode Tallyserialno"
 
 router.use(authMiddleware, async (req, res, next) => {
   try {
@@ -202,7 +202,8 @@ router.post("/:customerId/calls", async (req, res) => {
       if (error.code !== 11000) throw error
       call = await CustomerCall.findOneAndUpdate(filter, update, { new: true, runValidators: true })
     }
-    res.status(201).json({ id: call._id, tileOutcome: status })
+    const savedOutcome = call.selectedOutcome ?? call.outcome
+    res.status(201).json({ id: call._id, tileOutcome: getCallStatus(savedOutcome) })
   } catch {
     res.status(503).json({ message: "Unable to save call details." })
   }

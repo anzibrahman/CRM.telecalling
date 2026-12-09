@@ -34,6 +34,8 @@ const dateFilters = [
 function CallDetails({ detail, staff, period, date, branch, onClose, onTransferred }) {
   const dialog = useRef(null)
   const transferRequest = useRef(null)
+  const [detailPeriod, setDetailPeriod] = useState(period)
+  const [detailDate, setDetailDate] = useState(date)
   const [page, setPage] = useState(null)
   const [cursors, setCursors] = useState([null])
   const [destination, setDestination] = useState("")
@@ -51,15 +53,21 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
   const [notice, setNotice] = useState("")
   const [reload, setReload] = useState(0)
   const before = cursors.at(-1)
+  const detailNeedsDate = detailPeriod === "month" || detailPeriod === "date"
 
   useEffect(() => {
     dialog.current.showModal()
   }, [])
 
   useEffect(() => {
+    if (detailNeedsDate && !detailDate) {
+      setPage(null)
+      setLoadError("")
+      return
+    }
     const controller = new AbortController()
     api.get(`${endpoint}/details`, {
-      params: { staffId: source || undefined, outcome: detail.outcome, period, date: date || undefined, branch: branch || undefined, before: before || undefined },
+      params: { staffId: source || undefined, outcome: detail.outcome, period: detailPeriod, date: detailDate || undefined, branch: branch || undefined, before: before || undefined },
       signal: controller.signal,
     }).then(({ data }) => {
       if (controller.signal.aborted) return
@@ -69,7 +77,7 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
       if (!controller.signal.aborted) setLoadError(error.response?.data?.message || "Unable to load call details.")
     })
     return () => controller.abort()
-  }, [detail, period, date, branch, before, reload, source])
+  }, [detail, detailPeriod, detailDate, detailNeedsDate, branch, before, reload, source])
 
   async function reassign() {
     setSaving(true)
@@ -81,9 +89,9 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
         toStaffId: destination,
         mode,
         outcome: detail.outcome,
-        period,
+        period: detailPeriod,
         branch: branch || undefined,
-        date: date || undefined,
+        date: detailDate || undefined,
         callIds: selectAll ? undefined : [...selected],
       }
       const selectionKey = JSON.stringify(selection)
@@ -132,6 +140,29 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
         </div>
         <button type="button" onClick={onClose} disabled={saving} className="shrink-0 rounded-xl border border-white/30 bg-white/10 px-4 py-2 text-sm font-medium hover:bg-white/20 focus-visible:outline-white disabled:opacity-50">Close</button>
       </header>
+      <div className="mx-3 mt-3 flex w-fit max-w-[calc(100%-1.5rem)] shrink-0 self-end flex-wrap items-end justify-start gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm shadow-sm sm:mx-5">
+        <label className="grid gap-1 text-xs font-semibold text-slate-700">
+          Detail date filter
+          <select value={detailPeriod} disabled={saving} onChange={event => {
+            setDetailPeriod(event.target.value)
+            setDetailDate("")
+            setSelected(new Set())
+            setSelectAll(false)
+            changePage([null])
+          }} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+            {dateFilters.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        {(detailPeriod === "month" || detailPeriod === "date") && <label className="grid gap-1 text-xs font-semibold text-slate-700">
+          {detailPeriod === "month" ? "Month" : "Date"}
+          <input type={detailPeriod} value={detailDate} disabled={saving} onChange={event => {
+            setDetailDate(event.target.value)
+            setSelected(new Set())
+            setSelectAll(false)
+            changePage([null])
+          }} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
+        </label>}
+      </div>
       <section aria-labelledby="transfer-settings-title" className="mx-3 mt-3 shrink-0 rounded-2xl border border-slate-200 bg-white p-4 text-sm shadow-sm sm:mx-5">
         <h3 id="transfer-settings-title" className="mb-3 font-semibold text-slate-950">Transfer settings</h3>
         <div className="grid gap-4 xl:grid-cols-2">
@@ -192,7 +223,7 @@ function CallDetails({ detail, staff, period, date, branch, onClose, onTransferr
       {notice && <p role="status" className="px-5 py-2 text-sm text-emerald-700">{notice}</p>}
       {saveError && <p role="alert" className="px-5 py-2 text-sm text-red-700">{saveError}</p>}
       {loadError ? <p role="alert" className="p-5 text-sm text-red-700">{loadError}</p>
-        : !page ? <p role="status" className="p-5 text-sm">Loading call details…</p>
+        : !page ? <p role="status" className="p-5 text-sm">{detailNeedsDate && !detailDate ? `Select a ${detailPeriod} to see call details.` : "Loading call details…"}</p>
         : !page.data.length ? <p className="p-5 text-sm">No calls match this count.</p>
         : <div className="m-3 min-h-48 flex-1 overflow-auto rounded-2xl border border-slate-200 bg-white shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 sm:m-5"
             tabIndex={0} role="region" aria-label="Customers available for reassignment">
@@ -302,8 +333,8 @@ export default function TallyCallSummary() {
               setBranch(event.target.value)
             }} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
               <option value="">All branches</option>
-              <option value="Tally">Camet (Tally)</option>
-              <option value="Marg">Accuanet (Marg)</option>
+              <option value="Tally">Camet</option>
+              <option value="Marg">Accuanet</option>
             </select>
           </label>
           <label className="grid gap-1 text-xs font-semibold text-slate-700">

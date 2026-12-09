@@ -27,6 +27,10 @@ const avatarTones = [
   "bg-amber-100 text-amber-800",
 ]
 
+function tileForOutcome(outcome, groups) {
+  return Object.entries(groups).find(([, values]) => values.includes(outcome))?.[0]
+}
+
 export default function AssignedCustomers() {
   const [report, setReport] = useState({ data: [], total: 0, outcomeCounts: {}, outcomes: [], nextCursor: null })
   const [cursors, setCursors] = useState([null])
@@ -135,8 +139,9 @@ export default function AssignedCustomers() {
       if (!data?.id) throw new Error("Call save was not confirmed.")
       setNotice(`Call saved for ${selected.Contactperson || selected.Customer}.`)
       setCursors([null])
-      const tileOutcome = data.tileOutcome ?? draft.outcome
-      setHistoryOutcome(outcomeTiles.some(([outcome]) => outcome === tileOutcome) ? tileOutcome : notYetCalledOutcome)
+      const tileOutcome = tileForOutcome(draft.outcome, outcomeGroups)
+        ?? (outcomeTiles.some(([outcome]) => outcome === data.tileOutcome) ? data.tileOutcome : historyOutcome)
+      setHistoryOutcome(tileOutcome)
       setHistoryCursors([null])
       setHistoryRefresh(value => value + 1)
       setDraft(emptyCall)
@@ -167,11 +172,11 @@ export default function AssignedCustomers() {
                       <FiUser aria-hidden="true" />
                     </span>
                     <div className="min-w-0 break-words">
-                      <p className="text-sm font-semibold leading-snug text-slate-950">{customer.Contactperson || customer.Customer}</p>
-                      <p className="text-xs leading-snug tabular-nums text-slate-600">{[customer.Company || (customer.Contactperson && customer.Customer), customer.Mobilenumber || customer.ContactNumber].filter(Boolean).join(" · ")}</p>
+                      <p className="text-sm font-semibold leading-snug text-slate-950">{customer.Customer || customer.Contactperson}</p>
+                      <p className="text-xs leading-snug tabular-nums text-slate-600">{[customer.Company || (customer.Customer && customer.Contactperson), customer.Mobilenumber || customer.ContactNumber || customer.Phone2].filter(Boolean).join(" · ")}</p>
                     </div>
                   </div>
-                  <button type="button" disabled={saving} aria-pressed={selected?._id === customer._id} aria-label={`Call ${customer.Contactperson || customer.Customer}`} onClick={() => { if (selected?._id !== customer._id) openCall(customer) }} className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-blue-50 text-blue-800 ring-1 ring-inset ring-blue-200 transition-colors hover:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 aria-pressed:bg-blue-700 aria-pressed:text-white disabled:opacity-50">
+                  <button type="button" disabled={saving} aria-pressed={selected?._id === customer._id} aria-label={`Call ${customer.Customer || customer.Contactperson}`} onClick={() => { if (selected?._id !== customer._id) openCall(customer) }} className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-blue-50 text-blue-800 ring-1 ring-inset ring-blue-200 transition-colors hover:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 aria-pressed:bg-blue-700 aria-pressed:text-white disabled:opacity-50">
                     <FiPhone aria-hidden="true" />
                   </button>
                 </li>
@@ -256,9 +261,19 @@ export default function AssignedCustomers() {
                   </div>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-700">
-                  {(selected.Mobilenumber || selected.ContactNumber) && <span className="inline-flex items-center gap-1.5 rounded-md bg-teal-100 px-2.5 py-1.5 font-medium text-teal-900"><FiPhone aria-hidden="true" className="shrink-0" />{selected.Mobilenumber || selected.ContactNumber}</span>}
+                  {[
+                    ["Mobile number", selected.Mobilenumber],
+                    ["Phone 1", selected.ContactNumber],
+                    ["Phone 2", selected.Phone2],
+                  ].filter(([, number]) => number).map(([label, number]) => (
+                    <span key={label} className="inline-flex items-center gap-1.5 rounded-md bg-teal-100 px-2.5 py-1.5 font-medium text-teal-900">
+                      <FiPhone aria-hidden="true" className="shrink-0" />{label} · {number}
+                    </span>
+                  ))}
+                  {(selected.Gstno || selected.gstNo) && <span className="inline-flex items-center rounded-md bg-slate-100 px-2.5 py-1.5 font-medium">GSTIN · {selected.Gstno || selected.gstNo}</span>}
                   {selected.Emailid && <span className="inline-flex min-w-0 items-center gap-1.5 break-all rounded-md bg-violet-100 px-2.5 py-1.5 font-medium text-violet-900"><FiMail aria-hidden="true" className="shrink-0" />{selected.Emailid}</span>}
-                  {(selected.location || selected.Address || selected.address2 || selected.address3) && <span className="inline-flex min-w-0 items-center gap-1.5 break-words rounded-md bg-sky-100 px-2.5 py-1.5 font-medium text-sky-900"><FiMapPin aria-hidden="true" className="shrink-0" />{[selected.Address, selected.address2, selected.address3, selected.location].filter(Boolean).join(", ")}</span>}
+                  {(selected.Address || selected.address2 || selected.address3) && <span className="inline-flex min-w-0 items-center gap-1.5 break-words rounded-md bg-sky-100 px-2.5 py-1.5 font-medium text-sky-900"><FiMapPin aria-hidden="true" className="shrink-0" />{[selected.Address, selected.address2, selected.address3].filter(Boolean).join(", ")}</span>}
+                  {selected.location && <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-100 px-2.5 py-1.5 font-medium text-sky-900"><FiMapPin aria-hidden="true" className="shrink-0" />City · {selected.location}</span>}
                 </div>
               </header>
               {selected.latestCall && <div className="space-y-1 border-b border-slate-200 bg-slate-50 px-5 py-3 text-sm">

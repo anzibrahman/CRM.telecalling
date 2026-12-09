@@ -82,6 +82,23 @@ button:focus-visible {
     transform: translateX(-200%);
   }
 }
+
+@keyframes customer-allocation-progress {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+
+.customer-allocation-progress-indicator {
+  animation: customer-allocation-progress 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .customer-allocation-progress-indicator {
+    animation: none;
+    width: 100%;
+    opacity: 0.65;
+  }
+}
 .sidebar-image-select {
   width: 100%;
 }

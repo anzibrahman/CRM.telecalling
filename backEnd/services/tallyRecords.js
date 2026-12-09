@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto"
 
-const limits = { Customer: 300, Company: 300, Address: 2000, address2: 2000, address3: 2000, State: 150, Country: 150, Pincode: 30, Contactperson: 300, ContactNumber: 100, Mobilenumber: 100, Emailid: 320, Tallyserialno: 200, Gstno: 30, tin: 50, location: 300 }
+const limits = { Customer: 300, Company: 300, Address: 2000, address2: 2000, address3: 2000, State: 150, Country: 150, Pincode: 30, Contactperson: 300, ContactNumber: 100, Phone2: 100, Mobilenumber: 100, Emailid: 320, Tallyserialno: 200, Gstno: 30, tin: 50, location: 300 }
 export const tallyFields = Object.keys(limits)
-const contactTextFields = new Set(["Emailid", "ContactNumber", "Mobilenumber"])
+const contactTextFields = new Set(["Emailid", "ContactNumber", "Phone2", "Mobilenumber"])
 const aliases = {
   name: "Customer", address1: "Address", pin: "Pincode", email: "Emailid",
-  contact: "Contactperson", phone1: "ContactNumber", mobile: "Mobilenumber",
+  contact: "Contactperson", phone1: "ContactNumber", phone2: "Phone2", mobile: "Mobilenumber",
   state: "State", country: "Country",
 }
 
@@ -39,6 +39,15 @@ export function tallyIdentity(record, branch) {
   ])).digest("hex")
 }
 
+export const excelPhoneFields = ["ContactNumber", "Phone2", "Mobilenumber"]
+
+export function excelCustomerIdentity(record, branch) {
+  return createHash("sha256").update(JSON.stringify([
+    "excel", record.name || record.Customer, (record.Gstno || record.gstNo || "").trim().toUpperCase(),
+    String(branch ?? ""),
+  ])).digest("hex")
+}
+
 export function tallyCustomerFields(record, job) {
   const { Customer, Tallyserialno, ...details } = record
   const importMatchKey = tallyIdentity(record, job.branchId ?? job.branch)
@@ -53,13 +62,12 @@ export function tallyCustomerFields(record, job) {
 
 // Pipeline updates fence out writes from older imports, including a stale worker.
 // $literal keeps user values beginning with '$' as data.
-export function tallyUpsert(record, job, existing, serialOnly = false) {
-  const { importMatchKey, values: customerValues } = tallyCustomerFields(record, job)
-  const values = serialOnly ? {
-    importMatchKey,
-    ...(job.branch ? { branch: job.branch } : {}),
-    ...(job.branchId ? { branchId: job.branchId } : {}),
-  } : customerValues
+export function tallyUpsert(record, job, existing, excelKey) {
+  const { importMatchKey: tallyKey, values: customerValues } = tallyCustomerFields(record, job)
+  const importMatchKey = excelKey ?? tallyKey
+  const values = excelKey && existing
+    ? Object.fromEntries(excelPhoneFields.map(field => [field, record[field]]))
+    : { ...customerValues, importMatchKey }
   const filter = existing ? { _id: existing._id } : { sourceCompanyId: job.sourceCompanyId, importMatchKey }
   const generation = { $ifNull: ["$syncGeneration", -1] }
   const apply = { $or: [
@@ -68,7 +76,7 @@ export function tallyUpsert(record, job, existing, serialOnly = false) {
   ] }
   Object.assign(values, { syncGeneration: job.generation, syncBatch: job.nextBatch, lastImportId: job._id })
   const set = Object.fromEntries(Object.entries(values).map(([field, value]) => [field, { $cond: [apply, { $literal: value }, `$${field}`] }]))
-  if (record.Tallyserialno) set.Tallyserialno = { $cond: [
+  if (record.Tallyserialno && !(excelKey && existing)) set.Tallyserialno = { $cond: [
     { $and: [apply, { $eq: [{ $ifNull: ["$Tallyserialno", ""] }, ""] }] },
     { $literal: record.Tallyserialno },
     "$Tallyserialno",

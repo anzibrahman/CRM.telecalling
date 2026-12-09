@@ -383,11 +383,19 @@ router.patch("/call-summary/reassign", async (req, res) => {
 })
 
 router.post("/assign", async (req, res) => {
-  const { start, end, customerIds = [], staffId, branch, gst, pendingOnly = false } = req.body || {}
+  const { start, end, rowStart, rowEnd, customerIds = [], staffId, branch, gst, search, allocation = "pending", pendingOnly = false } = req.body || {}
+  const hasRowRange = rowStart !== undefined || rowEnd !== undefined
+  const firstRow = Number(rowStart)
+  const lastRow = Number(rowEnd)
   if (!isId(staffId) || !Array.isArray(customerIds) || !customerIds.every(isId) ||
       (branch !== undefined && !reportBranches.includes(branch)) || (gst !== undefined && !gstOptions.includes(gst)) ||
-      typeof pendingOnly !== "boolean") {
+      (search !== undefined && (typeof search !== "string" || search.length > 100)) ||
+      !["pending", "all"].includes(allocation) || typeof pendingOnly !== "boolean") {
     return res.status(400).json({ message: "Select a staff member and valid customers." })
+  }
+  if (hasRowRange && (!isSerial(rowStart) || !isSerial(rowEnd) || !Number.isSafeInteger(firstRow) ||
+      !Number.isSafeInteger(lastRow) || firstRow < 1 || lastRow < firstRow || start !== undefined || end !== undefined || customerIds.length)) {
+    return res.status(400).json({ message: "Enter a valid row-number range without another selection." })
   }
   const selectors = []
   if (start !== undefined || end !== undefined) {
@@ -397,20 +405,29 @@ router.post("/assign", async (req, res) => {
     selectors.push({ Tallyserialno: { $regex: /^\d+$/, $gte: start, $lte: end } })
   }
   if (customerIds.length) selectors.push({ _id: { $in: customerIds } })
-  if (!selectors.length) return res.status(400).json({ message: "Select customers or enter a serial range." })
+  if (!hasRowRange && !selectors.length) return res.status(400).json({ message: "Select customers or enter a serial range." })
+
+  const rowFilter = {}
+  if (branch) rowFilter.branch = branch
+  const rowConditions = []
+  if (gst) rowConditions.push(gstFilter(gst))
+  const query = search?.trim()
+  if (query) {
+    const pattern = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const searchableFields = ["name", "Customer", "Contactperson", "Mobilenumber", "ContactNumber", "Emailid", "Tallyserialno", "branch"]
+    const matches = searchableFields.map(field => ({ [field]: { $regex: pattern, $options: "i" } }))
+    const matchingBranch = { camet: "Tally", accuanet: "Marg" }[query.toLowerCase()]
+    if (matchingBranch) matches.push({ branch: matchingBranch })
+    rowConditions.push({ $or: matches })
+  }
+  if (rowConditions.length) rowFilter.$and = rowConditions
 
   let assigned = 0
   try {
     if (!await models.Staff.exists({ _id: staffId, isVerified: true })) {
       return res.status(404).json({ message: "Select an active staff member." })
     }
-    const customers = Customer.find({
-      sourceCompanyId: req.tallySourceCompanyId, ...(branch ? { branch } : {}),
-      ...(gst ? { $and: [gstFilter(gst)] } : {}), $or: selectors,
-    })
-      .collation(numericSerialCollation)
-      .select("_id").sort({ _id: 1 }).lean().cursor()
-    await customers.eachAsync(async batch => {
+    const assignBatch = async batch => {
       const assignment = { staffId, assignedBy: req.owner.userId }
       const now = new Date()
       const result = await AssignCustomer.bulkWrite(batch.map(({ _id }) => ({
@@ -424,11 +441,36 @@ router.post("/assign", async (req, res) => {
         },
       })))
       assigned += pendingOnly ? result.upsertedCount : batch.length
-    }, { batchSize: 500 })
+    }
+    if (hasRowRange) {
+      const pipeline = [
+        { $match: { sourceCompanyId: req.tallySourceCompanyId } },
+        { $sort: { _id: 1 } },
+        { $lookup: {
+          from: AssignCustomer.collection.name, localField: "_id", foreignField: "_id",
+          pipeline: [{ $project: { _id: 1 } }], as: "assignment",
+        } },
+        ...(allocation === "pending" ? [{ $match: { "assignment.0": { $exists: false } } }] : []),
+        ...(Object.keys(rowFilter).length ? [{ $match: rowFilter }] : []),
+        { $skip: firstRow - 1 },
+        { $limit: lastRow - firstRow + 1 },
+        ...(pendingOnly && allocation === "all" ? [{ $match: { "assignment.0": { $exists: false } } }] : []),
+        { $project: { _id: 1 } },
+      ]
+      const customers = Customer.aggregate(pipeline).cursor({ batchSize: 500 })
+      await customers.eachAsync(assignBatch, { batchSize: 500 })
+    }
+    if (selectors.length) {
+      const customers = Customer.find({
+        sourceCompanyId: req.tallySourceCompanyId, ...(branch ? { branch } : {}),
+        ...(gst ? { $and: [gstFilter(gst)] } : {}), $or: selectors,
+      }).collation(numericSerialCollation).select("_id").sort({ _id: 1 }).lean().cursor()
+      await customers.eachAsync(assignBatch, { batchSize: 500 })
+    }
     if (!assigned) return res.status(404).json({ message: pendingOnly ? "No matching pending customers found." : "No matching customers found." })
     res.json({ assigned })
   } catch {
-    res.status(503).json({ message: "Allocation could not finish. Retry the same selection to complete it." })
+    res.status(503).json({ message: "Allocation could not finish. Retry the same selection to complete it.", assigned })
   }
 })
 

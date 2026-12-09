@@ -130,6 +130,7 @@ const staffSchema = new Schema(
         LostLeads: Boolean,
         OwnLead: Boolean,
         CallRegistration: Boolean,
+        CallList: Boolean,
         SupportDepartment: Boolean,
         FollowupSummary: Boolean,
         ProductWiseReport: Boolean,

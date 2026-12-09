@@ -3,11 +3,11 @@ import { FiChevronLeft, FiChevronRight, FiDownload, FiLoader, FiSearch } from "r
 import api from "../../../api/api"
 
 const columns = [
-  ["Customer", "Name"], ["branch", "Branch"], ["Address", "Address 1"],
-  ["address2", "Address 2"], ["address3", "Address 3"], ["location", "Location"],
+  ["Customer", "Name"], ["Address", "Address 1"],
+  ["address2", "Address 2"], ["address3", "Address 3"], ["location", "City"],
   ["State", "State"], ["Country", "Country"], ["Pincode", "Pincode"], ["Contactperson", "Contact person"],
-  ["ContactNumber", "Contact number"], ["Mobilenumber", "Mobile number"],
-  ["Emailid", "Email ID"], ["tin", "TIN"], ["Tallyserialno", "Tally serial number"],
+  ["ContactNumber", "Phone 1"], ["Phone2", "Phone 2"], ["Mobilenumber", "Mobile number"],
+  ["Emailid", "Email ID"], ["tin", "TIN"], ["Tallyserialno", "Tally serial number"], ["branch", "Branch"],
 ]
 
 const addressCell = "min-w-36 max-w-48 whitespace-pre-wrap text-slate-600"
@@ -19,6 +19,7 @@ const customerCellStyles = {
   address3: addressCell,
   Pincode: "whitespace-nowrap tabular-nums",
   ContactNumber: "whitespace-nowrap tabular-nums",
+  Phone2: "whitespace-nowrap tabular-nums",
   Mobilenumber: "whitespace-nowrap tabular-nums",
   tin: "whitespace-nowrap tabular-nums",
   Tallyserialno: "tabular-nums",
@@ -28,14 +29,21 @@ const customerCellStyles = {
 const importColumns = [
   ...columns.filter(([key]) => key !== "branch"), ["Customer", "Customer"], ["Address", "Address"],
   ["Company", "Company"], ["Tallyserialno", "Tally serial no."],
-  ["Gstno", "GST no."],
+  ["Gstno", "GST no."], ["Gstno", "GSTIN"], ["Gstno", "GSTIN number"],
 ]
 
-const excelFields = ["name", "address1", "address2", "address3", "pin", "email", "contact", "phone1", "mobile", "state", "country", "tin", "location"]
+const excelFields = ["name", "address1", "address2", "address3", "pin", "email", "contact", "phone1", "phone2", "mobile", "state", "country", "tin", "location"]
 const fieldClass = "h-8 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:bg-slate-100"
 const pageButtonClass = "grid size-8 place-items-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-40"
-const branchLabels = { Tally: "Camet (Tally)", Marg: "Accuanet (Marg)" }
+const branchLabels = { Tally: "Camet", Marg: "Accuanet" }
 const pageSize = 100
+
+function importBranchLabel(branchName) {
+  const normalized = branchName?.trim().toUpperCase()
+  if (normalized === "CAMET") return "Camet"
+  if (normalized === "ACCUANET") return "Accuanet"
+  return branchName
+}
 
 function reportList(payload) {
   if (!Array.isArray(payload?.data)) throw new Error("Unexpected Tally report response.")
@@ -89,7 +97,7 @@ function ExcelImportDialog({ onImport, onClose }) {
           <select required value={branchId} onChange={event => setBranchId(event.target.value)}
             disabled={!branches?.length} className={fieldClass}>
             <option value="">{branches || error ? "Select a branch" : "Loading branches…"}</option>
-            {branches?.map(branch => <option key={branch._id} value={branch._id}>{branch.branchName}</option>)}
+            {branches?.map(branch => <option key={branch._id} value={branch._id}>{importBranchLabel(branch.branchName)}</option>)}
           </select>
         </label>
         {error && <p role="alert" className="text-red-700">{error}</p>}
@@ -242,41 +250,36 @@ export default function TallyCustomers() {
       return
     }
     setBusyAction("allocate")
-    setAllocationProgress({ phase: hasRange ? "searching" : "allocating", completed: 0, total: 0, found: 0, allocated: 0 })
+    setAllocationProgress({ phase: hasRange ? "range" : "allocating", completed: 0, total: hasRange ? 0 : selected.size, allocated: 0 })
     try {
-      const customerIds = new Set(selected)
       if (hasRange) {
-        let after
-        do {
-          const { data } = await api.get("/reports/tally-customers", { params: {
-            limit: pageSize, after, rowStart: rangeStart, rowEnd: rangeEnd, allocation: allocationFilter,
-            search: search.trim() || undefined, branch: branchFilter || undefined, gst: gstFilter || undefined,
-          } })
-          for (const row of reportList(data)) {
-            if (!row.isAllocated) customerIds.add(row._id)
-          }
-          setAllocationProgress(previous => ({ ...previous, found: customerIds.size }))
-          after = data.nextCursor
-        } while (after)
-      }
-      if (!customerIds.size) {
-        setActionError("No pending customers match this selection.")
-        return
-      }
-      const ids = [...customerIds]
-      allocationTotal = ids.length
-      setAllocationProgress({ phase: "allocating", completed: 0, total: allocationTotal, found: allocationTotal, allocated: 0 })
-      for (let offset = 0; offset < ids.length; offset += 100) {
         const { data } = await api.post("/reports/tally-customers/assign", {
-          staffId, customerIds: ids.slice(offset, offset + 100), pendingOnly: true,
-          ...(branchFilter ? { branch: branchFilter } : {}),
-          ...(gstFilter ? { gst: gstFilter } : {}),
+          staffId, rowStart: rangeStart, rowEnd: rangeEnd, allocation: allocationFilter, pendingOnly: true,
+          search: search.trim() || undefined, branch: branchFilter || undefined, gst: gstFilter || undefined,
         })
         if (!Number.isInteger(data?.assigned) || data.assigned < 0) {
           throw new Error("The CRM API did not confirm allocation. Check that the connected backend has the Tally allocation update.")
         }
-        allocatedSoFar += data.assigned
-        setAllocationProgress({ phase: "allocating", completed: Math.min(offset + 100, allocationTotal), total: allocationTotal, found: allocationTotal, allocated: allocatedSoFar })
+        allocatedSoFar = data.assigned
+      } else {
+        const ids = [...selected]
+        if (!ids.length) {
+          setActionError("Select customers or enter a row-number range.")
+          return
+        }
+        allocationTotal = ids.length
+        for (let offset = 0; offset < ids.length; offset += 100) {
+          const { data } = await api.post("/reports/tally-customers/assign", {
+            staffId, customerIds: ids.slice(offset, offset + 100), pendingOnly: true,
+            ...(branchFilter ? { branch: branchFilter } : {}),
+            ...(gstFilter ? { gst: gstFilter } : {}),
+          })
+          if (!Number.isInteger(data?.assigned) || data.assigned < 0) {
+            throw new Error("The CRM API did not confirm allocation. Check that the connected backend has the Tally allocation update.")
+          }
+          allocatedSoFar += data.assigned
+          setAllocationProgress({ phase: "allocating", completed: Math.min(offset + 100, allocationTotal), total: allocationTotal, allocated: allocatedSoFar })
+        }
       }
       if (!allocatedSoFar) {
         setActionError("No matching pending customers found.")
@@ -291,16 +294,18 @@ export default function TallyCustomers() {
     } catch (err) {
       const response = err.response
       const message = response?.data?.message
+      if (Number.isInteger(response?.data?.assigned)) allocatedSoFar = response.data.assigned
+      const partial = allocatedSoFar ? ` ${allocatedSoFar} customer(s) were allocated before the error.` : ""
       if (typeof message === "string" && message) {
-        setActionError(allocatedSoFar ? `${message} ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : message)
+        setActionError(`${message}${partial}`)
       } else if (err.message?.startsWith("The CRM API did not confirm allocation.")) {
-        setActionError(`${err.message}${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
+        setActionError(`${err.message}${partial}`)
       } else if (response?.status === 404 || response?.status === 405) {
-        setActionError(`Tally allocation is unavailable on the connected CRM backend. Deploy the Tally allocation update to that backend.${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
+        setActionError(`Tally allocation is unavailable on the connected CRM backend. Deploy the Tally allocation update to that backend.${partial}`)
       } else if (!response) {
-        setActionError(`Could not reach the CRM API to confirm allocation. Check your connection and try again.${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
+        setActionError(`Could not reach the CRM API to confirm allocation. Check your connection and try again.${partial}`)
       } else {
-        setActionError(`The CRM API could not confirm allocation (HTTP ${response.status}).${allocatedSoFar ? ` ${allocatedSoFar} of ${allocationTotal} customer(s) were allocated before the error.` : ""}`)
+        setActionError(`The CRM API could not confirm allocation (HTTP ${response.status}).${partial}`)
       }
       if (allocatedSoFar) setRefresh(value => value + 1)
     } finally { setBusyAction(null); setAllocationProgress(null) }
@@ -469,10 +474,10 @@ export default function TallyCustomers() {
           </select>
         </label>
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">Start from
-          <input type="text" inputMode="numeric" maxLength={200} value={start} disabled={busy} onChange={event => { setStart(event.target.value); setCursors([null]) }} placeholder="First row no." className={`${fieldClass} w-36 font-normal`} />
+          <input type="text" inputMode="numeric" maxLength={200} value={start} disabled={busy} onChange={event => { setStart(event.target.value); setCursors([null]); setSelected(new Set()) }} placeholder="First row no." className={`${fieldClass} w-36 font-normal`} />
         </label>
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">End to
-          <input type="text" inputMode="numeric" maxLength={200} value={end} disabled={busy} onChange={event => { setEnd(event.target.value); setCursors([null]) }} placeholder="Last row no." className={`${fieldClass} w-36 font-normal`} />
+          <input type="text" inputMode="numeric" maxLength={200} value={end} disabled={busy} onChange={event => { setEnd(event.target.value); setCursors([null]); setSelected(new Set()) }} placeholder="Last row no." className={`${fieldClass} w-36 font-normal`} />
         </label>
         <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-600">Allocated to
           <select value={staffId} disabled={busy} onChange={event => setStaffId(event.target.value)} className={`${fieldClass} w-40 font-normal`}>
@@ -500,11 +505,25 @@ export default function TallyCustomers() {
       </div>}
       {busyAction === "allocate" && allocationProgress && <div className="mb-3 rounded-lg border border-slate-200 bg-white px-3 py-2">
         <div role="status" aria-live="polite" className="tabular-nums">
-          {allocationProgress.phase === "searching"
-            ? <p>Finding customers… {allocationProgress.found.toLocaleString()} found</p>
+          {allocationProgress.phase === "range"
+            ? <p>Allocating selected customer range…</p>
             : <p>Processed {allocationProgress.completed.toLocaleString()} / {allocationProgress.total.toLocaleString()} customers ({Math.floor(100 * allocationProgress.completed / allocationProgress.total)}%) · {allocationProgress.allocated.toLocaleString()} allocated</p>}
         </div>
-        <progress className="mt-2 w-full" aria-label="Customer allocation progress" max={allocationProgress.total || undefined} value={allocationProgress.phase === "allocating" ? allocationProgress.completed : undefined} />
+        <div
+          role="progressbar"
+          aria-label="Customer allocation progress"
+          aria-valuemin={0}
+          aria-valuemax={allocationProgress.total || undefined}
+          aria-valuenow={allocationProgress.total ? allocationProgress.completed : undefined}
+          aria-valuetext={allocationProgress.total
+            ? `${allocationProgress.completed} of ${allocationProgress.total} customers processed`
+            : "Allocating selected customer range"}
+          className="relative mt-2 h-2 w-full overflow-hidden rounded-full bg-blue-100"
+        >
+          {allocationProgress.total
+            ? <div className="h-full rounded-full bg-blue-700 transition-[width] duration-300" style={{ width: `${100 * allocationProgress.completed / allocationProgress.total}%` }} />
+            : <div className="customer-allocation-progress-indicator absolute inset-y-0 left-0 w-1/3 rounded-full bg-blue-700" />}
+        </div>
       </div>}
       {notice && <p role="status" className="mb-3 text-slate-700">{notice}</p>}
       {actionError && <p role="alert" className="mb-3 text-red-700">{actionError}</p>}
@@ -513,8 +532,6 @@ export default function TallyCustomers() {
       <p className="mb-2 shrink-0 font-medium text-slate-800" aria-live="polite">
         {allocationFilter === "pending" ? "Total pending customers" : "Total customers"} ·{" "}
         <strong className="text-sm tabular-nums text-blue-950">{counts?.total?.toLocaleString() ?? "—"}</strong>
-        {!loading && counts && counts.matchingTotal !== counts.total &&
-          <span className="ml-3 font-normal">{counts.matchingTotal.toLocaleString()} matching</span>}
       </p>
       <div ref={tableRegion} className="min-h-[55vh] flex-1 overflow-auto rounded-xl border border-slate-300 bg-white shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600" aria-busy={loading} tabIndex={0} role="region" aria-label="Tally customer details table">
         <table className="w-full min-w-[1200px] text-left text-xs leading-snug text-slate-700">

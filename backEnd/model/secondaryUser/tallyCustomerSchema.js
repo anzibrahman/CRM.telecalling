@@ -14,6 +14,7 @@ const TallyCustomerSchema = new mongoose.Schema(
     Company: { type: String, trim: true, default: "" },
     Contactperson: { type: String, trim: true, default: "" },
     ContactNumber: { type: String, trim: true, default: "" },
+    Phone2: { type: String, trim: true, default: "" },
     Mobilenumber: { type: String, trim: true, default: "" },
     Emailid: { type: String, trim: true, default: "" },
     Tallyserialno: { type: String, trim: true },

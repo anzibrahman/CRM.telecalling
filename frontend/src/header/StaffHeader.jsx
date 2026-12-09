@@ -217,7 +217,7 @@ export default function StaffHeader({
         to: "/staff/transaction/call-list",
         label: "Call List",
         icon: FiPhoneCall,
-        control: true
+        control: permissions.CallList ?? true
       },
       {
         to: "/staff/transaction/leave-application",

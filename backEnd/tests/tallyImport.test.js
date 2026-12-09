@@ -15,6 +15,7 @@ import Branch from "../model/primaryUser/branchSchema.js"
 import tallyReportRoutes from "../routes/tallyReportRoutes.js"
 import assignedCustomerRoutes from "../routes/assignedCustomerRoutes.js"
 import Customer from "../model/secondaryUser/tallyCustomerSchema.js"
+import RegisteredCustomer from "../model/secondaryUser/customerSchema.js"
 import AssignCustomer from "../model/secondaryUser/assignCustomerSchema.js"
 import CustomerCall from "../model/secondaryUser/customerCallSchema.js"
 import models from "../model/auth/authSchema.js"
@@ -198,7 +199,9 @@ test("report imports Excel rows and allocates the union of numeric range and che
   assert.match((await sameDay.json()).message, /next calendar day/)
   const saved = await logCall(report.data[0]._id, draft)
   assert.equal(saved.status, 201)
-  const call = await CustomerCall.findById((await saved.json()).id).lean()
+  const savedResult = await saved.json()
+  assert.equal(savedResult.tileOutcome, "Convert to Lead")
+  const call = await CustomerCall.findById(savedResult.id).lean()
   assert.equal(String(call.staffId), String(staffId))
   assert.equal(String(call.customerId), report.data[0]._id)
   assert.equal(call.outcome, draft.outcome)
@@ -214,6 +217,8 @@ test("report imports Excel rows and allocates the union of numeric range and che
   assert.equal(history.data[0].customerName, report.data[0].Customer)
   assert.equal(history.data[0].outcome, draft.outcome)
   assert.equal(history.data[0].createdAt, call.lastCallAt.toISOString())
+  const convertedCustomers = await fetch(`${base}/assigned?outcome=Convert%20to%20Lead`, { headers: staffHeaders }).then(res => res.json())
+  assert.ok(convertedCustomers.data.some(customer => customer._id === report.data[0]._id))
   const pending = await fetch(`${base}/assigned?outcome=Not%20Yet%20Called`, { headers: staffHeaders }).then(res => res.json())
   assert.equal(pending.total, 3)
   assert.ok(pending.data.every(customer => customer._id !== report.data[0]._id))
@@ -250,7 +255,9 @@ test("report imports Excel rows and allocates the union of numeric range and che
   }
   const overwritten = await logCall(updatedCustomerId, { ...draft, ...softwareDetails, outcome: "Not Interested" })
   assert.equal(overwritten.status, 201)
-  assert.equal((await overwritten.json()).id, interestedSummary.data[0]._id)
+  const overwrittenResult = await overwritten.json()
+  assert.equal(overwrittenResult.id, interestedSummary.data[0]._id)
+  assert.equal(overwrittenResult.tileOutcome, "Not Interested")
   assert.equal(await CustomerCall.countDocuments({ customerId: updatedCustomerId, staffId }), 1)
   const current = await CustomerCall.findById(interestedSummary.data[0]._id).lean()
   assert.equal(current.callCount, 2)
@@ -452,14 +459,40 @@ test("report imports Excel rows and allocates the union of numeric range and che
   assert.equal(nextCalls.nextCursor, null)
 })
 
+test("row-range allocation assigns report rows directly with the active filters", async () => {
+  const staffId = new mongoose.Types.ObjectId()
+  await models.Staff.collection.insertOne({
+    _id: staffId, name: "Range allocation staff", role: "Staff", isVerified: true,
+    email: "range-allocation@example.test", attendanceId: 91003,
+  })
+  const customers = await Customer.insertMany(Array.from({ length: 4 }, (_, index) => ({
+    name: `Direct range customer ${index + 1}`, Customer: `Direct range customer ${index + 1}`,
+    sourceCompanyId: "camet-tally", branch: "Tally",
+  })))
+  const ordered = customers.sort((first, second) => first._id.toString().localeCompare(second._id.toString()))
+  const response = await fetch(`${base}/report/assign`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      staffId, rowStart: "2", rowEnd: "3", allocation: "pending", pendingOnly: true,
+      branch: "Tally", search: "Direct range customer",
+    }),
+  })
+  assert.equal(response.status, 200)
+  assert.deepEqual((await response.json()).assigned, 2)
+  const allocations = await AssignCustomer.find({ staffId }).sort({ _id: 1 }).lean()
+  assert.deepEqual(allocations.map(allocation => String(allocation._id)), ordered.slice(1, 3).map(customer => String(customer._id)))
+})
+
 test("Tally push accepts the new customer fields without a serial or mobile", async () => {
-  const row = { name: "Example shop", address1: "Main Road", address2: "Floor 2", address3: "Market", pin: "001234", email: "shop@example.com", contact: "Asha", phone1: "0123456", mobile: "", tin: "00123", state: "Kerala", country: "India", location: "Kochi" }
+  const row = { name: "Example shop", address1: "Main Road", address2: "Floor 2", address3: "Market", pin: "001234", email: "shop@example.com", contact: "Asha", phone1: "0123456", phone2: "0098765", mobile: "", tin: "00123", state: "Kerala", country: "India", location: "Kochi" }
   assert.equal((await upload([row])).status, 202)
   await processNextTallyImport()
   const saved = await Customer.findOne({ name: row.name }).lean()
   assert.equal(saved.branch, "Tally")
   assert.equal(String(saved.branchId), String(cametBranch._id))
   assert.equal(saved.Pincode, row.pin)
+  assert.equal(saved.Phone2, row.phone2)
   assert.equal(saved.address2, row.address2)
   assert.equal(saved.address3, row.address3)
   assert.equal(saved.location, row.location)
@@ -476,17 +509,18 @@ test("Tally push accepts the new customer fields without a serial or mobile", as
     method: "POST",
     headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ data: [
-      { ...row, Tallyserialno: "000124", pin: "110001", state: "", country: "", location: "" },
-      { name: "Blank tax and PIN", Tallyserialno: "000125" },
-      { name: "Explicit location", Tallyserialno: "000126", pin: "110001", location: "Existing location" },
-      { name: "Unknown PIN", Tallyserialno: "000127", pin: "999999" },
-      { name: "TIN lookup", Tallyserialno: "000128", tin: "29123456789" },
+      { ...row, name: "Excel customer", Tallyserialno: "000124", pin: "110001", state: "", country: "", location: "" },
+      { name: "Blank tax and PIN", Tallyserialno: "000125", phone1: "101" },
+      { name: "Explicit location", Tallyserialno: "000126", phone1: "102", pin: "110001", location: "Existing location" },
+      { name: "Unknown PIN", Tallyserialno: "000127", phone1: "103", pin: "999999" },
+      { name: "TIN lookup", Tallyserialno: "000128", phone1: "104", tin: "29123456789" },
       { name: "GSTIN lookup", Tallyserialno: "000129", Gstno: "33ABCDE1234F1Z5" },
-      { name: "Explicit state and country", Tallyserialno: "000130", state: "Ontario", country: "Canada" },
+      { name: "Explicit state and country", Tallyserialno: "000130", phone1: "105", state: "Ontario", country: "Canada" },
     ] }),
   })
   assert.equal(excelUpload.status, 200)
   assert.equal((await Customer.findOne({ Tallyserialno: "000124" }).lean()).location, "Central Delhi")
+  assert.equal((await Customer.findOne({ Tallyserialno: "000124" }).lean()).Phone2, row.phone2)
   assert.equal((await Customer.findOne({ Tallyserialno: "000125" }).lean()).Country, "India")
   assert.equal((await Customer.findOne({ Tallyserialno: "000126" }).lean()).location, "Central Delhi")
   assert.equal((await Customer.findOne({ Tallyserialno: "000127" }).lean()).location, "")
@@ -659,14 +693,18 @@ test("Excel imports valid rows and reports skipped rows using their original she
     { name: "Correctable customer", email: "invalid address@example.com", State: 123 },
     { name: "Valid customer", email: "not an address", phone1: "office ext. 42", mobile: 12345 },
     { name: "" },
-  ], [4, 7, 11])
+    { name: "GSTIN only", Gstno: "33ABCDE1234F1Z5" },
+    { name: "No phone or GSTIN", phone1: " ", phone2: "", mobile: "", Gstno: " ", tin: "29123456789" },
+  ], [4, 7, 11, 12, 13])
   assert.equal(response.status, 200)
   const job = await response.json()
-  assert.equal(job.total, 1)
-  assert.equal(job.skipped, 2)
+  assert.equal(job.total, 2)
+  assert.equal(job.skipped, 3)
   assert.equal(response.headers.get("cache-control"), "no-store")
   assert.equal(await TallyBatch.countDocuments({ jobId: job.id }), 0)
-  assert.equal(await Customer.countDocuments(), 1)
+  assert.equal(await Customer.countDocuments(), 2)
+  assert.ok(await Customer.exists({ name: "GSTIN only", Gstno: "33ABCDE1234F1Z5" }))
+  assert.equal(await Customer.exists({ name: "No phone or GSTIN" }), null)
   assert.ok(await Customer.exists({
     name: "Valid customer", Emailid: "not an address", ContactNumber: "office ext. 42", Mobilenumber: "12345",
   }))
@@ -676,6 +714,7 @@ test("Excel imports valid rows and reports skipped rows using their original she
     rows: [
       { row: 4, customer: "Correctable customer", reason: "State must be a string", values: ["Correctable customer", "invalid address@example.com"] },
       { row: 11, customer: "", reason: "Customer is required for matching existing customers", values: ["", ""] },
+      { row: 13, customer: "No phone or GSTIN", reason: "No phone number or GSTIN provided", values: ["No phone or GSTIN", ""], duplicate: false },
     ],
   })
   const stored = await TallyImport.collection.findOne({ _id: new mongoose.Types.ObjectId(job.id) })
@@ -683,8 +722,8 @@ test("Excel imports valid rows and reports skipped rows using their original she
   assert.equal(stored.skippedExport, undefined)
   assert.equal((await mongoose.connection.db.listCollections({ name: "tallyrejectedrows" }).toArray()).length, 0)
   const { data: jobs } = await (await fetch(url, { headers })).json()
-  assert.equal(jobs[0].processed, 1)
-  assert.equal(jobs[0].skipped, 2)
+  assert.equal(jobs[0].processed, 2)
+  assert.equal(jobs[0].skipped, 3)
   assert.equal(jobs[0].skippedRows, undefined)
   const invalid = await post([{ name: "", email: "no email" }], [8])
   assert.equal(invalid.status, 200)
@@ -694,19 +733,19 @@ test("Excel imports valid rows and reports skipped rows using their original she
   assert.equal(failed.total, 0)
   assert.equal((await TallyImport.findById(failed.id)).active, false)
   assert.equal(failed.skippedExport.rows[0].row, 8)
-  const corrected = await post([{ name: download.rows[0].values[0], email: "" }], [2])
+  const corrected = await post([{ name: download.rows[0].values[0], phone2: "42", email: "" }], [2])
   assert.equal(corrected.status, 200)
   assert.equal((await corrected.json()).skipped, 0)
   assert.ok(await Customer.exists({ name: "Correctable customer" }))
 })
 
-test("Excel skips matching customers, fills a missing serial, and separates branches and contacts", async () => {
+test("Excel rejects matching phone details and updates changed phones for the same name and GSTIN", async () => {
   const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" }
   const url = `${base}/report/imports`
   const post = async (email, extra = {}, branchId) => {
     const response = await fetch(url, {
       method: "POST", headers, body: JSON.stringify({
-        data: [{ name: "Repeat customer", mobile: "123", contact: "Priya", email, ...extra }], rowNumbers: [4], branchId,
+        data: [{ name: "Repeat customer", phone1: "100", phone2: "200", mobile: "123", Gstno: "32GST1", contact: "Priya", email, ...extra }], rowNumbers: [4], branchId,
         exportColumns: [{ key: "name", label: "Name" }, { key: "email", label: "Email" }],
       }),
     })
@@ -727,16 +766,41 @@ test("Excel skips matching customers, fills a missing serial, and separates bran
   assert.equal(duplicate.skippedExport.rows[0].row, 4)
   assert.deepEqual(duplicate.skippedExport.rows[0].values, ["Repeat customer", "changed@example.com"])
   assert.match(duplicate.skippedExport.rows[0].reason, /Duplicate data/)
-  await post("changed@example.com", { Tallyserialno: "00023" })
+  await post("changed@example.com", { phone1: "101", phone2: "201", mobile: "124" })
   assert.equal(await Customer.countDocuments(), 1)
-  const filled = await Customer.findById(original._id).lean()
-  assert.equal(filled.Emailid, "original@example.com")
-  assert.equal(filled.Tallyserialno, "00023")
-  await post("other@example.com", { Tallyserialno: "99" })
-  assert.equal((await Customer.findById(original._id).lean()).Tallyserialno, "00023")
-  await post("other@example.com", { contact: "Arun" })
+  const updated = await Customer.findById(original._id).lean()
+  assert.equal(updated.Emailid, "original@example.com")
+  assert.deepEqual([updated.ContactNumber, updated.Phone2, updated.Mobilenumber], ["101", "201", "124"])
+  await post("other@example.com", { Gstno: "32GST2" })
   await post("other@example.com", {}, cametBranch._id)
   assert.equal(await Customer.countDocuments(), 3)
+})
+
+test("Excel skips registered customer name and mobile matches and exports their original values", async t => {
+  const registered = await RegisteredCustomer.create({ customerName: "Registered customer", mobile: "00123" })
+  t.after(() => RegisteredCustomer.deleteOne({ _id: registered._id }))
+  const response = await fetch(`${base}/report/imports`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      data: [
+        { name: "Registered customer", mobile: "00123" },
+        { name: "Registered customer", mobile: "00456" },
+        { name: "Different customer", mobile: "00123" },
+      ],
+      rowNumbers: [4, 5, 6],
+      exportColumns: [{ key: "name", label: "Name" }, { key: "mobile", label: "Mobile number" }],
+    }),
+  })
+  assert.equal(response.status, 200)
+  const job = await response.json()
+  assert.equal(job.duplicateSkipped, 1)
+  assert.deepEqual(job.skippedExport.rows, [{
+    row: 4, customer: "Registered customer", reason: "Already exists in Customers",
+    values: ["Registered customer", "00123"], duplicate: true,
+  }])
+  assert.equal(await Customer.countDocuments(), 2)
+  assert.equal(await Customer.exists({ name: "Registered customer", Mobilenumber: "00123" }), null)
 })
 
 test("Excel worker skips a database-rejected row and saves the other rows in the batch", async () => {
@@ -760,10 +824,10 @@ test("Excel worker skips a database-rejected row and saves the other rows in the
     const response = await fetch(url, {
       method: "POST", headers, body: JSON.stringify({
         data: [
-          { name: "Valid customer one", email: "one@example.com" },
-          { name: "Conflicting customer", email: "shared@example.com" },
+          { name: "Valid customer one", phone1: "101", email: "one@example.com" },
+          { name: "Conflicting customer", phone1: "102", email: "shared@example.com" },
           { name: "", email: "invalid address@example.com" },
-          { name: "Valid customer two", email: "two@example.com" },
+          { name: "Valid customer two", phone1: "103", email: "two@example.com" },
         ],
         rowNumbers: [3, 7, 9, 15],
         branchId: cametBranch._id,

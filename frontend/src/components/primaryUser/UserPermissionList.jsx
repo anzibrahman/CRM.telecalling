@@ -50,6 +50,7 @@ const UserPermissionList = ({ user, closeModal, refresh }) => {
     LostLeads: false,
     OwnLead: false,
     CallRegistration: false,
+    CallList: true,
     SupportDepartment: false,
     LeaveApplication: false,
     SignUpCustomer: false,
@@ -59,6 +60,8 @@ const UserPermissionList = ({ user, closeModal, refresh }) => {
     WorkAllocation: false,
     ExcelConverter: false,
     Summary: false,
+    CustomerContacts: false,
+    CustomerCallsSummary: false,
     ExpiryRegister: false,
     FollowupSummary: false,
     ProductWiseReport: false,
@@ -148,6 +151,7 @@ const UserPermissionList = ({ user, closeModal, refresh }) => {
         label: "Transactions",
         items: [
           { key: "CallRegistration", label: "Call Registration" },
+          { key: "CallList", label: "Call List" },
           { key: "SupportDepartment", label: "Support Department" },
           { key: "LeaveApplication", label: "Leave Application" },
           { key: "Lead", label: "New Lead" },
@@ -175,6 +179,8 @@ const UserPermissionList = ({ user, closeModal, refresh }) => {
             label: "Service",
             items: [
               { key: "Summary", label: "Call Summary" },
+              { key: "CustomerContacts", label: "Customer List" },
+              { key: "CustomerCallsSummary", label: "Call List Summary" },
               { key: "ExpiryRegister", label: "Expiry Register" },
               { key: "AccountSearch", label: "Account Search" }
             ]
