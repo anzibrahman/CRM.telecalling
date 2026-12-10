@@ -3,47 +3,19 @@ import Customer from "../model/secondaryUser/tallyCustomerSchema.js"
 import RegisteredCustomer from "../model/secondaryUser/customerSchema.js"
 import { TallyBatch, TallyImport } from "../model/tallyImportSchema.js"
 import { ensureTallyIndexes } from "./tallyImportService.js"
-import { excelCustomerIdentity, excelPhoneFields, tallyIdentity, tallyUpsert, tallyFields, normalizeTallyRecord } from "./tallyRecords.js"
+import { customerBackfill, customerNameIdentity, customerPhoneFields, tallyUpsert, tallyFields, normalizeTallyRecord } from "./tallyRecords.js"
 
 const LEASE_MS = 5 * 60000
-const duplicateReason = "Duplicate data: customer name, GSTIN, Phone 1, Phone 2, and Mobile number match."
+const duplicateReason = "Duplicate data: a customer with this name has no blank fields that this row can fill."
 const registeredDuplicateReason = "Already exists in Customers"
 const missingContactReason = "No phone number or GSTIN provided"
-const ambiguousReason = "Multiple customers have this name and GSTIN in the selected branch."
+const ambiguousReason = "Multiple customers have this name in the selected branch."
 const rowWriteReasons = new Map([
   [11000, "Conflicts with an existing customer under a database uniqueness rule. Check the matching customer details before retrying."],
   [121, "The database rejected this customer's details under a validation rule."],
 ])
 
-async function findExistingCustomers(groups, job, branch) {
-  const names = [...new Set([...groups.values()].map(({ record }) => record.Customer))]
-  const branchScope = job.branchId
-    ? [{ branchId: job.branchId }, { branchId: null, branch: job.branch }]
-    : [{ branchId: null, branch: job.branch ?? null }]
-  const customers = await Customer.collection.find({
-    sourceCompanyId: job.sourceCompanyId,
-    $or: [
-      { importMatchKey: { $in: [...groups.keys()] } },
-      { $and: [
-        { $or: branchScope },
-        { $or: [{ name: { $in: names } }, { Customer: { $in: names } }] },
-      ] },
-    ],
-  }).sort({ _id: 1 }).toArray()
-  const existing = new Map()
-  for (const customer of customers) {
-    if (groups.has(customer.importMatchKey)) {
-      existing.set(customer.importMatchKey, customer)
-      continue
-    }
-    if (customer.importMatchKey && customer.importMatchKey !== excelCustomerIdentity(customer, branch)) continue
-    const key = tallyIdentity({ ...customer, Customer: customer.name || customer.Customer }, branch)
-    if (groups.has(key) && !existing.has(key)) existing.set(key, customer)
-  }
-  return existing
-}
-
-async function findExcelCustomers(records, job, branch) {
+async function findCustomersByName(records, job) {
   if (!records.length) return new Map()
   const names = [...new Set(records.map(record => record.Customer))]
   const customers = await Customer.collection.find({
@@ -55,7 +27,7 @@ async function findExcelCustomers(records, job, branch) {
   }).toArray()
   const matches = new Map()
   for (const customer of customers) {
-    const key = excelCustomerIdentity(customer, branch)
+    const key = customer.name || customer.Customer
     const group = matches.get(key) ?? []
     group.push(customer)
     matches.set(key, group)
@@ -63,73 +35,65 @@ async function findExcelCustomers(records, job, branch) {
   return matches
 }
 
-const customerMobilePair = (name, mobile) => JSON.stringify([name, mobile])
-const hasExcelContact = record => Boolean(record.Gstno || excelPhoneFields.some(field => record[field]))
+const hasImportContact = record => Boolean(record.Gstno || customerPhoneFields.some(field => record[field]))
 
 async function findRegisteredDuplicates(records) {
-  const mobiles = [...new Set(records.map(record => record.Mobilenumber).filter(Boolean))]
-  if (!mobiles.length) return new Set()
-  const customers = await RegisteredCustomer.find({ mobile: { $in: mobiles } })
-    .select({ _id: 0, customerName: 1, mobile: 1 }).lean()
-  return new Set(customers.map(({ customerName, mobile }) => customerMobilePair(customerName, mobile)))
+  const names = [...new Set(records.map(record => record.Customer))]
+  if (!names.length) return new Set()
+  const matchingNames = await RegisteredCustomer.distinct("customerName", { customerName: { $in: names } })
+  return new Set(matchingNames)
 }
 
 export async function saveImportBatch(batch, records, job) {
   const groups = new Map()
   const branch = job.branchId ?? job.branch
-  const isExcel = Boolean(batch.excelRows)
-  const registeredDuplicates = isExcel ? await findRegisteredDuplicates(records) : null
-  const isRegistered = record => registeredDuplicates.has(customerMobilePair(record.Customer, record.Mobilenumber))
-  const excelCustomers = isExcel
-    ? await findExcelCustomers(records.filter(record => hasExcelContact(record) && !isRegistered(record)), job, branch)
-    : null
+  const registeredDuplicates = await findRegisteredDuplicates(records)
+  const customers = await findCustomersByName(records.filter(record => !registeredDuplicates.has(record.Customer)), job)
   const skipped = []
   for (const [index, record] of records.entries()) {
-    if (isExcel) {
-      const reason = !hasExcelContact(record) ? missingContactReason : isRegistered(record) ? registeredDuplicateReason : null
-      if (reason) {
-        skipped.push({ ...batch.excelRows[index], customer: record.Customer, reason })
-        continue
-      }
+    const row = { ...batch.excelRows?.[index], customer: record.Customer }
+    const matches = customers.get(record.Customer) ?? []
+    const existing = matches[0]
+    const key = customerNameIdentity(record.Customer, branch)
+    const pending = groups.get(key)
+    const replay = !batch.excelRows && existing?.syncGeneration === job.generation && existing.syncBatch === job.nextBatch
+      ? existing.importBatchRows : undefined
+    // A prior attempt may have written this customer before its batch was checkpointed.
+    if (replay?.accepted.includes(index)) continue
+
+    const previous = existing ? { ...existing, ...pending?.record } : pending?.record
+    const backfill = previous && !replay ? customerBackfill(record, previous) : null
+    let reason
+    if (registeredDuplicates.has(record.Customer)) reason = registeredDuplicateReason
+    else if (matches.length > 1) reason = ambiguousReason
+    else if ((!previous || (replay?.inserted && index < replay.accepted[0])) && !hasImportContact(record)) reason = missingContactReason
+    else if (previous && !Object.keys(backfill ?? {}).length) reason = duplicateReason
+    if (reason) {
+      skipped.push({ ...row, reason })
+      continue
     }
-    const key = isExcel ? excelCustomerIdentity(record, branch) : tallyIdentity(record, branch)
-    const group = groups.get(key) ?? { record: { ...record }, rows: [] }
-    if (isExcel) {
-      const matches = excelCustomers.get(key) ?? []
-      const row = { ...batch.excelRows[index], customer: record.Customer }
-      const previous = groups.has(key) ? group.record : matches[0]
-      const duplicate = previous && excelPhoneFields.every(field => (previous[field] ?? "") === record[field])
-      if (matches.length > 1 || duplicate) {
-        skipped.push({ ...row, reason: matches.length > 1 ? ambiguousReason : duplicateReason })
-        continue
-      }
-      for (const field of excelPhoneFields) group.record[field] = record[field]
-      group.rows.push(row)
-      group.existing = matches[0]
-      group.excelKey = key
-    } else {
-      group.record = { ...record, Tallyserialno: record.Tallyserialno || group.record.Tallyserialno }
-    }
+
+    const group = pending ?? { record: { ...record }, rows: [], accepted: [], existing, key }
+    if (previous) group.record = { ...pending?.record, ...backfill }
+    group.rows.push(row)
+    group.accepted.push(index)
     groups.set(key, group)
   }
-  const existingCustomers = isExcel ? null : await findExistingCustomers(groups, job, branch)
-  const entries = [...groups].map(([key, group]) =>
-    isExcel ? group : { ...group, existing: existingCustomers.get(key) })
+  const entries = [...groups.values()]
   try {
     if (entries.length) {
-      await Customer.bulkWrite(entries.map(({ record, existing, excelKey }) => tallyUpsert(record, job, existing, excelKey)), { ordered: false, strict: false })
+      await Customer.bulkWrite(entries.map(({ record, existing, key, accepted }) =>
+        tallyUpsert(record, job, existing, key, batch.excelRows ? undefined : accepted)), { ordered: false, strict: false })
     }
   } catch (error) {
     const errors = error.writeErrors
-    if (batch.excelRows?.length !== records.length ||
-        error.result?.getWriteConcernError?.() || !Array.isArray(errors) || !errors.length ||
+    if (!batch.excelRows || error.result?.getWriteConcernError?.() || !Array.isArray(errors) || !errors.length ||
         errors.some(write => !entries[write.index] || !rowWriteReasons.has(write.code))) throw error
 
     skipped.push(...errors.flatMap(write => {
-      const { record, rows } = entries[write.index]
+      const { rows } = entries[write.index]
       return rows.map(row => ({
         ...row,
-        customer: record.Customer,
         reason: rowWriteReasons.get(write.code),
       }))
     }))

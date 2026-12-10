@@ -501,7 +501,7 @@ test("Tally push accepts the new customer fields without a serial or mobile", as
   assert.equal((await upload([{ ...row, location: "Updated location" }], "repeat-no-serial")).status, 202)
   await processNextTallyImport()
   assert.equal(await Customer.countDocuments({ name: row.name }), 1)
-  assert.equal((await Customer.findById(saved._id).lean()).location, "Updated location")
+  assert.equal((await Customer.findById(saved._id).lean()).location, row.location)
   assert.equal((await upload([{ ...row, Tallyserialno: "000123" }], "push-with-serial")).status, 202)
   await processNextTallyImport()
   assert.ok(await Customer.exists({ Customer: row.name, Tallyserialno: "000123" }))
@@ -537,7 +537,7 @@ test("Tally push accepts the new customer fields without a serial or mobile", as
     assert.equal(customer.State, state)
     assert.equal(customer.Country, country)
   }
-  assert.equal((await upload([{ name: "Tally push without country" }], "push-without-country")).status, 202)
+  assert.equal((await upload([{ name: "Tally push without country", phone1: "101" }], "push-without-country")).status, 202)
   await processNextTallyImport()
   assert.equal((await Customer.findOne({ name: "Tally push without country" }).lean()).Country, "")
 })
@@ -562,7 +562,7 @@ test("stream upload creates bounded durable batches, worker upserts and repeated
   await processNextTallyImport()
   assert.equal(await Customer.countDocuments(), 1001)
   assert.equal((await Customer.findById(first._id).lean()).Address, "Updated address")
-  assert.equal((await Customer.findById(first._id).lean()).Gstno, "32ABCDE1234F1Z6")
+  assert.equal((await Customer.findById(first._id).lean()).Gstno, "32ABCDE1234F1Z5")
   const completed = await TallyImport.findById(result.data.id).lean()
   assert.equal(completed.status, "completed")
   assert.equal(completed.processed, 1001)
@@ -617,7 +617,7 @@ test("data wrappers accept single and bulk customers without buffering the whole
   await processNextTallyImport()
   assert.equal(await Customer.countDocuments(), 1002)
   assert.equal((await Customer.findOne({ Tallyserialno: "wrapped-one" }).lean()).Address, "Updated through wrapper")
-  assert.equal((await Customer.findById(located._id).lean()).State, "Tamil Nadu")
+  assert.equal((await Customer.findById(located._id).lean()).State, "Kerala")
   const received = []
   const reader = createTallyJsonReader(async value => received.push(value))
   for (const byte of Buffer.from(JSON.stringify({ data: [record("split")] }))) await reader.write(Buffer.from([byte]))
@@ -629,7 +629,7 @@ test("data wrappers accept single and bulk customers without buffering the whole
   }
 })
 
-test("API matching uses name, mobile, contact person and branch while retaining an existing serial", async () => {
+test("API matches by name, fills blanks, and preserves populated fields", async () => {
   const original = record("shared-installation", { Customer: "ABC Traders", Contactperson: "Priya", Address: "Old address", Emailid: "old@example.com" })
   assert.equal((await upload([original], "original")).status, 202)
   await processNextTallyImport()
@@ -640,7 +640,8 @@ test("API matching uses name, mobile, contact person and branch while retaining 
   assert.equal(await Customer.countDocuments(), 1)
   const saved = await Customer.findById(first._id).lean()
   assert.equal(saved.Tallyserialno, original.Tallyserialno)
-  for (const field of ["Address", "Emailid", "Contactperson", "ContactNumber", "Gstno"]) assert.equal(saved[field], updated[field])
+  for (const field of ["Address", "Emailid", "Contactperson", "ContactNumber"]) assert.equal(saved[field], original[field])
+  assert.equal(saved.Gstno, updated.Gstno)
   const variants = [
     { ...updated, Customer: "Different customer" },
     { ...updated, Mobilenumber: "+919876543211" },
@@ -648,11 +649,11 @@ test("API matching uses name, mobile, contact person and branch while retaining 
   ]
   assert.equal((await upload(variants, "new-matches")).status, 202)
   await processNextTallyImport()
-  assert.equal(await Customer.countDocuments(), 4)
-  assert.equal(await Customer.countDocuments({ Tallyserialno: "shared-installation" }), 1)
+  assert.equal(await Customer.countDocuments(), 2)
+  assert.equal(await Customer.countDocuments({ name: "ABC Traders" }), 1)
   assert.equal((await upload([updated, ...variants], "repeat-all")).status, 202)
   await processNextTallyImport()
-  assert.equal(await Customer.countDocuments(), 4)
+  assert.equal(await Customer.countDocuments(), 2)
   assert.throws(() => normalizeTallyRecord({ ...original, Customer: "  " }, 1), /Customer is required/)
   await assert.rejects(Customer.collection.insertOne({ ...saved, _id: new mongoose.Types.ObjectId() }), error => error.code === 11000)
 })
@@ -672,14 +673,14 @@ test("API key is the only required custom header; repeat uploads still upsert", 
   assert.equal(await Customer.countDocuments(), 1)
 })
 
-test("duplicates within and across batches use the last record while preserving different matching combinations", async () => {
+test("duplicates within and across batches preserve the first populated value", async () => {
   const rows = Array.from({ length: 501 }, (_, i) => record(`id-${i}`))
   rows[1] = record("id-0", { Address: "Within batch" })
   rows[500] = record("id-0", { Address: "Last occurrence" })
   assert.equal((await upload(rows)).status, 202)
   await processNextTallyImport()
   assert.equal(await Customer.countDocuments(), 499)
-  assert.equal((await Customer.findOne({ Tallyserialno: "id-0" }).lean()).Address, "Last occurrence")
+  assert.equal((await Customer.findOne({ Tallyserialno: "id-0" }).lean()).Address, "Within batch")
 })
 
 test("Excel imports valid rows and reports skipped rows using their original sheet numbers", async () => {
@@ -739,7 +740,7 @@ test("Excel imports valid rows and reports skipped rows using their original she
   assert.ok(await Customer.exists({ name: "Correctable customer" }))
 })
 
-test("Excel rejects matching phone details and updates changed phones for the same name and GSTIN", async () => {
+test("Excel matches Tally customers by name within a branch and fills only blank fields", async () => {
   const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" }
   const url = `${base}/report/imports`
   const post = async (email, extra = {}, branchId) => {
@@ -766,17 +767,31 @@ test("Excel rejects matching phone details and updates changed phones for the sa
   assert.equal(duplicate.skippedExport.rows[0].row, 4)
   assert.deepEqual(duplicate.skippedExport.rows[0].values, ["Repeat customer", "changed@example.com"])
   assert.match(duplicate.skippedExport.rows[0].reason, /Duplicate data/)
-  await post("changed@example.com", { phone1: "101", phone2: "201", mobile: "124" })
+  const backfilled = await post("changed@example.com", {
+    phone1: "101", phone2: "201", mobile: "124", Gstno: "32GST2", address1: "New address",
+  })
+  assert.equal(backfilled.processed, 1)
   assert.equal(await Customer.countDocuments(), 1)
   const updated = await Customer.findById(original._id).lean()
   assert.equal(updated.Emailid, "original@example.com")
-  assert.deepEqual([updated.ContactNumber, updated.Phone2, updated.Mobilenumber], ["101", "201", "124"])
-  await post("other@example.com", { Gstno: "32GST2" })
+  assert.deepEqual([updated.ContactNumber, updated.Phone2, updated.Mobilenumber], ["100", "200", "123"])
+  assert.equal(updated.Gstno, "32GST1")
+  assert.equal(updated.Address, "New address")
+  const withoutIdentifiers = await post("", { phone1: "", phone2: "", mobile: "", Gstno: "", address2: "Suite 5" })
+  assert.equal(withoutIdentifiers.processed, 1)
+  assert.equal((await Customer.findById(original._id).lean()).address2, "Suite 5")
   await post("other@example.com", {}, cametBranch._id)
+  assert.equal(await Customer.countDocuments(), 2)
+
+  await Customer.collection.insertOne({ name: original.name, sourceCompanyId: original.sourceCompanyId,
+    branch: original.branch, branchId: original.branchId })
+  const ambiguous = await post("other@example.com", { address3: "Unassigned address" })
+  assert.match(ambiguous.skippedExport.rows[0].reason, /Multiple customers have this name/)
   assert.equal(await Customer.countDocuments(), 3)
+  assert.equal(await Customer.exists({ address3: "Unassigned address" }), null)
 })
 
-test("Excel skips registered customer name and mobile matches and exports their original values", async t => {
+test("Excel skips registered customer name matches regardless of mobile and exports their original values", async t => {
   const registered = await RegisteredCustomer.create({ customerName: "Registered customer", mobile: "00123" })
   t.after(() => RegisteredCustomer.deleteOne({ _id: registered._id }))
   const response = await fetch(`${base}/report/imports`, {
@@ -786,21 +801,22 @@ test("Excel skips registered customer name and mobile matches and exports their 
       data: [
         { name: "Registered customer", mobile: "00123" },
         { name: "Registered customer", mobile: "00456" },
+        { name: "Registered customer", mobile: "" },
         { name: "Different customer", mobile: "00123" },
       ],
-      rowNumbers: [4, 5, 6],
+      rowNumbers: [4, 5, 6, 7],
       exportColumns: [{ key: "name", label: "Name" }, { key: "mobile", label: "Mobile number" }],
     }),
   })
   assert.equal(response.status, 200)
   const job = await response.json()
-  assert.equal(job.duplicateSkipped, 1)
-  assert.deepEqual(job.skippedExport.rows, [{
-    row: 4, customer: "Registered customer", reason: "Already exists in Customers",
-    values: ["Registered customer", "00123"], duplicate: true,
-  }])
-  assert.equal(await Customer.countDocuments(), 2)
-  assert.equal(await Customer.exists({ name: "Registered customer", Mobilenumber: "00123" }), null)
+  assert.equal(job.duplicateSkipped, 3)
+  assert.deepEqual(job.skippedExport.rows, ["00123", "00456", ""].map((mobile, index) => ({
+    row: index + 4, customer: "Registered customer", reason: "Already exists in Customers",
+    values: ["Registered customer", mobile], duplicate: true,
+  })))
+  assert.equal(await Customer.countDocuments(), 1)
+  assert.ok(await Customer.exists({ name: "Different customer", Mobilenumber: "00123" }))
 })
 
 test("Excel worker skips a database-rejected row and saves the other rows in the batch", async () => {
@@ -888,7 +904,7 @@ test("Marg API saves the Accuanet branch ID and keeps its import credentials sep
   const tally = await upload([record("same-request-tally")])
   assert.equal(tally.status, 202)
   await processNextTallyImport()
-  const body = JSON.stringify({ name: "Marg API customer" })
+  const body = JSON.stringify({ name: "Marg API customer", Gstno: "32GST1" })
   const send = apiKey => fetch(`${base}/marg/imports`, {
     method: "POST",
     headers: {
@@ -909,6 +925,35 @@ test("Marg API saves the Accuanet branch ID and keeps its import credentials sep
   assert.equal(String(saved.branchId), String(accuanetBranch._id))
   assert.equal((await send(margKey)).status, 200)
   assert.equal((await fetch(`${base}/integration/imports/${job.id}`, { headers: { "X-Tally-API-Key": key } })).status, 404)
+})
+
+test("Tally and Marg skip CRM names and reject new rows without a phone or GSTIN", async t => {
+  const registered = await RegisteredCustomer.create({ customerName: "Registered API customer", mobile: "100" })
+  t.after(() => RegisteredCustomer.deleteOne({ _id: registered._id }))
+  for (const [path, header, apiKey, branch] of [
+    ["integration", "X-Tally-API-Key", key, "Tally"],
+    ["marg", "X-Marg-API-Key", margKey, "Marg"],
+  ]) {
+    const response = await fetch(`${base}/${path}/imports`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", [header]: apiKey },
+      body: JSON.stringify([
+        { name: "Registered API customer", mobile: "200" },
+        { name: "No identifiers", email: "customer@example.com" },
+        { name: "GST-only API customer", Gstno: "32GST1" },
+        { name: "GST-only API customer", address1: "Main Road" },
+      ]),
+    })
+    assert.equal(response.status, 202)
+    const job = await response.json()
+    await processNextTallyImport()
+    const stored = await TallyImport.findById(job.id).lean()
+    assert.equal(stored.processed, 2)
+    assert.equal(stored.skipped, 2)
+    assert.equal(stored.duplicateSkipped, 1)
+    assert.equal(await Customer.countDocuments({ branch }), 1)
+    assert.ok(await Customer.exists({ name: "GST-only API customer", branch, Address: "Main Road", Gstno: "32GST1" }))
+  }
 })
 
 test("authentication, idempotency conflicts and source-level backpressure", async () => {
