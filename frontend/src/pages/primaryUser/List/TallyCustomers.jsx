@@ -355,6 +355,7 @@ export default function TallyCustomers() {
         const record = Object.fromEntries(keys.flatMap((key, index) => key ? [[key, row[index] || ""]] : []))
         if (newFormat && !record.name.trim() && ledgerIndex >= 0) record.name = row[ledgerIndex] || ""
         if (newFormat && !record.location && cityIndex >= 0) record.location = row[cityIndex] || ""
+        if (!record.Gstno?.trim() && record.tin?.trim()) record.Gstno = record.tin
         return record
       })
       const progressId = `progress-${Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")}`
