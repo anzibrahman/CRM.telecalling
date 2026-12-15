@@ -402,8 +402,7 @@ export default function TallyCustomers() {
         if (controller.signal.aborted) return
         setRows(reportList(data))
         setNextCursor(data.nextCursor)
-        setCounts(Number.isInteger(data.total) && Number.isInteger(data.matchingTotal)
-          ? { total: data.total, matchingTotal: data.matchingTotal } : null)
+        setCounts(Number.isInteger(data.matchingTotal) ? { matchingTotal: data.matchingTotal } : null)
         if (tableRegion.current) tableRegion.current.scrollTop = 0
       })
       .catch(err => {
@@ -539,7 +538,7 @@ export default function TallyCustomers() {
       {error && <p role="alert" className="mb-3 text-red-700">{error}</p>}
       <p className="mb-2 shrink-0 font-medium text-slate-800" aria-live="polite">
         {allocationFilter === "pending" ? "Total pending customers" : "Total customers"} ·{" "}
-        <strong className="text-sm tabular-nums text-blue-950">{counts?.total?.toLocaleString() ?? "—"}</strong>
+        <strong className="text-sm tabular-nums text-blue-950">{loading ? "—" : counts?.matchingTotal?.toLocaleString() ?? "—"}</strong>
       </p>
       <div ref={tableRegion} className="min-h-[55vh] flex-1 overflow-auto rounded-xl border border-slate-300 bg-white shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600" aria-busy={loading} tabIndex={0} role="region" aria-label="Tally customer details table">
         <table className="w-full min-w-[1200px] text-left text-xs leading-snug text-slate-700">
